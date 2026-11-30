@@ -5,6 +5,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -16,6 +17,10 @@ import static com.yaob.service.TradeMath.*;
  * 从原 TradeEngineService（God Class）拆分而来，职责单一：输入该币的 24h ticker 与策略参数，
  * 输出命中的交易信号（direction/reason/threshold_ratio）；无状态，不触碰任何持仓/账户/数据库。
  * 依赖仅 BinanceFapiService（拉 K 线），可独立测试与复用。
+ * <p>
+ * [回测可信性] 保留 4 参 check() 供实盘使用；新增 5 参重载允许注入历史 K 线(klinesOverride)。
+ * 回测传入截至当前根的历史 K 线后，所有 fapi.klines() 调用与 BTC 趋势判定都改用历史数据，
+ * 杜绝“用当下实时K线回测过去”的未来函数。无 override 时行为与实盘完全一致。
  */
 @Slf4j
 @Service
@@ -52,7 +57,7 @@ public class StrategyDetectorService {
         }
     }
 
-    /** BTC是否处于上升趋势(现价>MA120_4h) */
+    /** BTC是否处于上升趋势(现价>MA20_4h) */
     public boolean isBtcBullish() {
         // 缓存有效期30分钟
         if (System.currentTimeMillis() - btcTrendTs > 30 * 60 * 1000) {
@@ -62,29 +67,81 @@ public class StrategyDetectorService {
     }
 
     /**
+     * [回测用] BTC趋势判定：当传入历史K线覆盖时，直接从覆盖数据算 4h MA20，
+     * 绝不回落到实盘实时K线(否则回测引入未来函数)。无 BTC 覆盖数据时返回中性默认 true。
+     */
+    public boolean isBtcBullish(Map<String, JsonNode> klinesOverride) {
+        if (klinesOverride != null) {
+            JsonNode btc = klinesOverride.get("BTCUSDT:4h");
+            if (btc != null && btc.isArray() && btc.size() >= 20) {
+                double sum = 0;
+                for (int i = btc.size() - 20; i < btc.size(); i++) {
+                    sum += btc.get(i).get(4).asDouble();
+                }
+                double ma20 = sum / 20;
+                double cur = btc.get(btc.size() - 1).get(4).asDouble();
+                return cur > ma20;
+            }
+            // 回测模式严禁读取“当下”实时K线；无历史BTC数据时保持中性默认(与 btcAboveMA20 初值一致)
+            return true;
+        }
+        return isBtcBullish();
+    }
+
+    /**
      * 按策略 key 检测单个币的信号。返回命中信号 Map 或 null。
+     * 实盘入口：不注入历史K线，内部照常调用 fapi.klines()。
+     *
      * @param sym  币安全原始交易对（如 "BTCUSDT"）
      * @param tick 该币的 24h ticker
      * @param p    该策略参数
      */
     public Map<String, Object> check(String key, String sym, Map<String, Object> tick, Map<String, Object> p) {
+        return check(key, sym, tick, p, null);
+    }
+
+    /**
+     * [回测可信性] 支持注入历史K线的检测入口。
+     *
+     * @param klinesOverride 可选。key 为 "SYMBOL:INTERVAL"（兼容单独 INTERVAL），
+     *                       value 为截至回测当前根的历史K线数组(Binance klines 格式)。
+     *                       非空时 checkD/E/F/G/H 内部所有 fapi.klines() 调用与 BTC 趋势判定均改用覆盖数据。
+     */
+    public Map<String, Object> check(String key, String sym, Map<String, Object> tick, Map<String, Object> p,
+                                     Map<String, JsonNode> klinesOverride) {
         switch (key) {
-            case "A": return checkA(tick, p);
-            case "B": return checkB(tick, p);
+            case "A": return checkA(tick, p, klinesOverride);
+            case "B": return checkB(tick, p, klinesOverride);
             case "C": return checkC(tick, p);
-            case "D": return checkD(sym, tick, p);
-            case "E": return checkE(sym, tick, p);
-            case "F": return checkF(sym, tick, p);
-            case "G": return checkG(sym, tick, p);
-            case "H": return checkH(sym, tick, p);
+            case "D": return checkD(sym, tick, p, klinesOverride);
+            case "E": return checkE(sym, tick, p, klinesOverride);
+            case "F": return checkF(sym, tick, p, klinesOverride);
+            case "G": return checkG(sym, tick, p, klinesOverride);
+            case "H": return checkH(sym, tick, p, klinesOverride);
             default: return null;
         }
     }
 
-    private Map<String, Object> checkA(Map<String, Object> tick, Map<String, Object> p) {
+    /**
+     * 统一K线获取点：回测有历史覆盖时读覆盖数据，否则走实盘 fapi.klines()。
+     * 抽出此方法后，所有 checkX 内部不再直接依赖“当下”K线。
+     */
+    private JsonNode getKlines(String sym, String interval, int limit,
+                               Map<String, JsonNode> klinesOverride) throws IOException, InterruptedException {
+        if (klinesOverride != null && !klinesOverride.isEmpty()) {
+            JsonNode ov = klinesOverride.get(sym + ":" + interval);
+            if (ov == null) ov = klinesOverride.get(interval); // 兼容仅按周期索引
+            // 回测模式缺该周期历史数据时返回 null(策略因数据不足而跳过)，绝不回落实时K线(未来函数)
+            return ov;
+        }
+        return fapi.klines(sym, interval, limit);
+    }
+
+    private Map<String, Object> checkA(Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 做空(A): 24h涨幅在[gain_min, gain_max] + 成交额达标
         // [v3.4 优化] BTC强势时禁止做空(顺大盘), need_btc_weak 缺省 true(默认过滤)
-        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish()) return null;
+        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish(klinesOverride)) return null;
         double g24 = getDouble(tick, "priceChangePercent"); // 已是百分比，如 38.5
         double qv = getDouble(tick, "quoteVolume");
         double gainMin = getParamDouble(p, "gain_min");
@@ -101,10 +158,11 @@ public class StrategyDetectorService {
         return null;
     }
 
-    private Map<String, Object> checkB(Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkB(Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 做空(B): 当日涨幅>=N% + 成交额达标
         // [v3.4 优化] BTC强势时禁止做空(顺大盘), need_btc_weak 缺省 true
-        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish()) return null;
+        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish(klinesOverride)) return null;
         double o = getDouble(tick, "openPrice");
         double c = getDouble(tick, "lastPrice");
         double g = pct(c, o); // 已是百分比，如 38.5
@@ -139,13 +197,14 @@ public class StrategyDetectorService {
         return null;
     }
 
-    private Map<String, Object> checkD(String sym, Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkD(String sym, Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 做空(D): N分钟涨幅>=N% (需1m k线)
         // [v3.4 优化] BTC强势时禁止做空(顺大盘), need_btc_weak 缺省 true
-        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish()) return null;
+        if (getParamBool(p, "need_btc_weak", true) && isBtcBullish(klinesOverride)) return null;
         int w = (int) getParamDouble(p, "window_minutes");
         try {
-            JsonNode k = fapi.klines(sym, "1m", w + 1);
+            JsonNode k = getKlines(sym, "1m", w + 1, klinesOverride);
             if (k == null || !k.isArray() || k.size() < w + 1) return null;
             double p0 = k.get(k.size() - w - 1).get(4).asDouble(); // close price
             double p1 = k.get(k.size() - 1).get(4).asDouble();
@@ -166,10 +225,11 @@ public class StrategyDetectorService {
         return null;
     }
 
-    private Map<String, Object> checkE(String sym, Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkE(String sym, Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 做多(E): 强趋势回踩 - 30天涨幅>100%, EMA50上方, 回撤20%-40%至0.618 Fib
         // [v3.4 优化] BTC弱势时禁止做多(顺大盘), need_btc_strong 缺省 true
-        if (getParamBool(p, "need_btc_strong", true) && !isBtcBullish()) return null;
+        if (getParamBool(p, "need_btc_strong", true) && !isBtcBullish(klinesOverride)) return null;
         double gain30dMin = getParamDouble(p, "gain_30d_min"); // 30天涨幅下限(%)
         int emaPeriod = (int) getParamDouble(p, "ema_period"); // EMA周期
         double pullbackMin = getParamDouble(p, "pullback_min"); // 回调下限(%)
@@ -184,7 +244,7 @@ public class StrategyDetectorService {
 
         try {
             // 拉30天日线K线计算涨幅、EMA、高低点
-            JsonNode k30d = fapi.klines(sym, "1d", 30 + emaPeriod + 5);
+            JsonNode k30d = getKlines(sym, "1d", 30 + emaPeriod + 5, klinesOverride);
             if (k30d == null || !k30d.isArray() || k30d.size() < emaPeriod + 5) return null;
 
             // 30天涨幅 = (最新收盘 / 30天前收盘 - 1) * 100
@@ -251,7 +311,8 @@ public class StrategyDetectorService {
         return null;
     }
 
-    private Map<String, Object> checkF(String sym, Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkF(String sym, Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 斐波那契双向: 用lookback_hours的K线高低点算区间, 做多回撤/做空反弹 + 容差 + 成交额达标
         int lookbackHours = (int) getParamDouble(p, "lookback_hours");
         double volMin = getParamDouble(p, "vol_min");
@@ -261,7 +322,7 @@ public class StrategyDetectorService {
 
         try {
             // 用1小时K线拉 lookback_hours 根
-            JsonNode k = fapi.klines(sym, "1h", lookbackHours);
+            JsonNode k = getKlines(sym, "1h", lookbackHours, klinesOverride);
             if (k == null || !k.isArray() || k.size() < lookbackHours) return null;
 
             double hi = 0, lo = Double.MAX_VALUE;
@@ -280,7 +341,7 @@ public class StrategyDetectorService {
             double tol = getParamDouble(p, "tolerance_ratio") / 100.0 * rng;
 
             // 大盘过滤器: BTC强势时只做多, BTC弱势时只做空 (顺大盘方向)
-            boolean btcBull = isBtcBullish();
+            boolean btcBull = isBtcBullish(klinesOverride);
 
             // 做空: 价格反弹至 fib_short 位 (lo + rng * fs) -- 仅BTC弱势时触发
             double shortPrice = lo + rng * fs;
@@ -308,7 +369,8 @@ public class StrategyDetectorService {
         return null;
     }
 
-    private Map<String, Object> checkG(String sym, Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkG(String sym, Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // G: 三重过滤 -- 1h EMA20/EMA60排列(趋势) + 量比(量价) + EMA60为多空分水岭(关键均线)
         // 6个子信号: 关注做多/回调做多/超跌反弹/关注做空/反弹做空/冲高回落做空
         double volMin = getParamDouble(p, "vol_min");
@@ -326,7 +388,7 @@ public class StrategyDetectorService {
         // 与 A-F 同口径：need_btc_weak(缺省 true)=BTC强势时禁做空；need_btc_strong(缺省 true)=BTC弱势时禁做多。
         boolean shortNeedsWeak  = getParamBool(p, "need_btc_weak", true);
         boolean longNeedsStrong = getParamBool(p, "need_btc_strong", true);
-        boolean btcBullish = isBtcBullish();
+        boolean btcBullish = isBtcBullish(klinesOverride);
 
         // [v3.5] 币自身大周期趋势闸门(4h EMA50 + “站稳”缓冲带)：
         // 仅靠大盘不够——币可自身强势而大盘未必（ONG 1h/4h 单边强，仍被摸顶做空）。
@@ -334,7 +396,7 @@ public class StrategyDetectorService {
         // “站稳缓冲”±3% 避免贴均线反复穿越的假方向。
         boolean coinBull4h;
         try {
-            JsonNode k4 = fapi.klines(sym, "4h", 60);
+            JsonNode k4 = getKlines(sym, "4h", 60, klinesOverride);
             if (k4 != null && k4.isArray() && k4.size() >= 50) {
                 double[] c4 = new double[k4.size()];
                 for (int i = 0; i < k4.size(); i++) c4[i] = k4.get(i).get(4).asDouble();
@@ -348,7 +410,7 @@ public class StrategyDetectorService {
         }
 
         try {
-            JsonNode kl = fapi.klines(sym, "1h", 120);
+            JsonNode kl = getKlines(sym, "1h", 120, klinesOverride);
             if (kl == null || !kl.isArray() || kl.size() < emaLong + 10) return null;
 
             // 收盘价数组
@@ -467,7 +529,9 @@ public class StrategyDetectorService {
                 reason = String.format("趋势偏空+缩量反弹(量比%.1f) 至EMA20上方", lastVolRatio);
             }
             // F. 冲高回落做空: 上影线长 + 收盘阴线 + 缩量 (需做空许可，强势币禁摸顶)
-            else if (shortAllowed && lastHigh - lastClose >= wickBodyRatio * Math.max(lastClose - lastOpen, 1e-9)
+            // [M1修复] 阴线实体 = lastOpen - lastClose(>0)；原用 lastClose-lastOpen 恒为负，被 1e-9 兜底吞掉，
+            //   导致任意上影都满足“长上影”，判定失真。改用阴线实体保证判定有效。
+            else if (shortAllowed && lastHigh - lastClose >= wickBodyRatio * Math.max(lastOpen - lastClose, 1e-9)
                     && isRedBar && lastVolRatio < 1.0) {
                 subSignal = "冲高回落";
                 direction = "SHORT";
@@ -564,7 +628,8 @@ public class StrategyDetectorService {
      *     · 防守位 = EMA20×1.03（上方），目标位 = 4h 前低
      *   - 冲高急拉至 EMA20×1.03 上方滞涨（长上影+阴线）→ 短线反手做空
      */
-    private Map<String, Object> checkH(String sym, Map<String, Object> tick, Map<String, Object> p) {
+    private Map<String, Object> checkH(String sym, Map<String, Object> tick, Map<String, Object> p,
+                                       Map<String, JsonNode> klinesOverride) {
         // 只绑定 BTC/ETH，其余币一律跳过
         if (!"BTCUSDT".equals(sym) && !"ETHUSDT".equals(sym)) return null;
 
@@ -575,7 +640,7 @@ public class StrategyDetectorService {
 
         try {
             // 4h K线：分水岭(EMA20) + 趋势(EMA60)
-            JsonNode k4 = fapi.klines(sym, "4h", 120);
+            JsonNode k4 = getKlines(sym, "4h", 120, klinesOverride);
             if (k4 == null || !k4.isArray() || k4.size() < emaLong + 10) return null;
             int n = k4.size();
             double[] c4 = new double[n];
@@ -632,7 +697,8 @@ public class StrategyDetectorService {
                 // ===== 分水岭下方：偏空区间（不主动追空，仅反抽滞涨做空） =====
                 boolean bearish = e20 < e60 && cur < e20;
                 boolean pullbackStall = cur >= e20 * 0.97 && cur <= e20; // 反抽至EMA20滞涨
-                boolean upperWick = lastHigh - lastClose >= 1.0 * Math.max(lastClose - o4[li], 1e-9)
+                // [M1修复] 阴线实体 = 开盘 - 收盘(>0)；原用 close-open 恒为负，被 1e-9 兜底吞掉使长上影判定恒真。
+                boolean upperWick = lastHigh - lastClose >= 1.0 * Math.max(o4[li] - lastClose, 1e-9)
                         && redBar; // 长上影+阴线=冲高回落
                 if (pullbackStall && (redBar || upperWick)) {
                     direction = "SHORT";

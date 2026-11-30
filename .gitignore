@@ -25,6 +25,11 @@ nohup.out
 .env
 *.env.local
 
+# 备份/临时文件（历史上曾包含明文口令，禁止入库）
+*.bak
+*.orig
+application.yml.bak
+
 # Docker data
 mysql_data/
 redis_data/

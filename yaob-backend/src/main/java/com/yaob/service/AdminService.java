@@ -1,5 +1,7 @@
 package com.yaob.service;
 
+import com.yaob.common.BusinessException;
+import com.yaob.common.ResultCode;
 import com.yaob.config.CryptoUtil;
 import com.yaob.dto.AdminUserVO;
 import com.yaob.entity.*;
@@ -9,6 +11,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -62,10 +65,11 @@ public class AdminService {
         return result;
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public void setVip(String username, boolean vip, int days) {
         User user = userMapper.findByUsername(username);
-        if (user == null) throw new RuntimeException("账号 " + username + " 不存在");
-        if (username.equals(adminUser)) throw new RuntimeException("不能修改管理员自身 VIP");
+        if (user == null) throw new BusinessException(ResultCode.PARAM_ERROR.getCode(), "账号 " + username + " 不存在");
+        if (username.equals(adminUser)) throw new BusinessException(ResultCode.PARAM_ERROR.getCode(), "不能修改管理员自身 VIP");
         user.setIsVip(vip);
         if (vip) {
             user.setVipExpireAt(days > 0 ? java.time.LocalDateTime.now().plusDays(days) : null);
@@ -75,14 +79,16 @@ public class AdminService {
         userMapper.updateById(user);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public void deleteUser(String username) {
         User user = userMapper.findByUsername(username);
-        if (user == null) throw new RuntimeException("账号 " + username + " 不存在");
-        if (username.equals(adminUser)) throw new RuntimeException("不能删除管理员账号");
+        if (user == null) throw new BusinessException(ResultCode.PARAM_ERROR.getCode(), "账号 " + username + " 不存在");
+        if (username.equals(adminUser)) throw new BusinessException(ResultCode.PARAM_ERROR.getCode(), "不能删除管理员账号");
         userMapper.deleteById(user.getId());
     }
 
     /** [v3.6] 管理员设置/解除用户的单日亏损熔断 (circuit_breaker_override) */
+    @Transactional(rollbackFor = Exception.class)
     public void setCircuitBreakerOverride(Long userId, boolean override) {
         User user = requireUser(userId);
         user.setCircuitBreakerOverride(override);
@@ -95,7 +101,7 @@ public class AdminService {
 
     private User requireUser(Long userId) {
         User u = userMapper.selectById(userId);
-        if (u == null) throw new RuntimeException("用户不存在 id=" + userId);
+        if (u == null) throw new BusinessException(ResultCode.PARAM_ERROR.getCode(), "用户不存在 id=" + userId);
         return u;
     }
 
@@ -131,7 +137,8 @@ public class AdminService {
                 asset.put("wallet_balance", n(acc, "totalWalletBalance"));
                 asset.put("available_balance", n(acc, "availableBalance"));
                 asset.put("unrealized_profit", n(acc, "totalUnrealizedProfit"));
-                asset.put("total_equity", n(acc, "totalWalletBalance") + n(acc, "totalUnrealizedProfit"));
+                asset.put("total_equity", BigDecimal.valueOf(
+                        n(acc, "totalWalletBalance") + n(acc, "totalUnrealizedProfit")));
                 asset.put("source", "binance_realtime");
                 realtime = true;
             }

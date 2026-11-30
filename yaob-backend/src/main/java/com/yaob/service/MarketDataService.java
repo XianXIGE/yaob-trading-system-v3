@@ -60,11 +60,11 @@ public class MarketDataService {
                 md.setCreatedAt(LocalDateTime.now());
                 batch.add(md);
             }
+            int success = 0; // 实际成功插入数（[L5] 原返回 batch.size() 准备数，虚报落库根数）
             if (!batch.isEmpty()) {
                 // MyBatis-Plus 无内置批量 insert; 分批单条插入+捕获唯一键冲突(幂等)。
                 // [fix v3.13.1] 原实现对所有异常空 catch 静默吞掉 + 日志打印 batch.size()(准备数而非成功数),
                 //   导致“落库 300 根”假象但实际一条未入。现改为: 统计真实成功数, 并记录第一条异常明细。
-                int success = 0;
                 String firstErr = null;
                 for (MarketData md : batch) {
                     try {
@@ -84,7 +84,7 @@ public class MarketDataService {
                             firstErr == null ? "未知" : firstErr);
                 }
             }
-            return batch.size();
+            return success;
         } catch (Exception e) {
             log.warn("[market:{}] {} {} 落库异常: {}", symbol, interval, e.getMessage());
             return 0;

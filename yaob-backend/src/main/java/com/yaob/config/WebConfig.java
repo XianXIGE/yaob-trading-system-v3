@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
@@ -24,12 +25,16 @@ public class WebConfig implements WebMvcConfigurer {
     @Autowired
     private ObjectMapper objectMapper;
 
+    /** 允许的前端来源（逗号分隔）；默认仅生产域名，禁止通配端口的任意来源 */
+    @Value("${yaob.cors.allowed-origins:https://jarvis-wx.cloud}")
+    private String[] allowedOrigins;
+
     private final SecureRandom random = new SecureRandom();
 
     @Override
     public void addCorsMappings(CorsRegistry registry) {
         registry.addMapping("/**")
-                .allowedOriginPatterns("https://jarvis-wx.cloud", "http://150.158.91.2:*")
+                .allowedOriginPatterns(allowedOrigins)
                 .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
                 .allowedHeaders("*")
                 .allowCredentials(true)
@@ -75,7 +80,10 @@ public class WebConfig implements WebMvcConfigurer {
             HttpSession session = request.getSession(false);
             if (session == null) {
                 response.setStatus(401);
-                return true;
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write(objectMapper.writeValueAsString(
+                        Map.of("code", 401, "msg", "会话不存在，请重新登录")));
+                return false;
             }
             Object sessionToken = session.getAttribute(TOKEN_ATTR);
             if (sessionToken == null) {
@@ -96,10 +104,14 @@ public class WebConfig implements WebMvcConfigurer {
     }
 
     /**
-     * 生成 CSRF Token（登录/注册成功后前端调用，用于后续写请求携带）。
-     * 暴露给控制器调用。
+     * 获取（必要时签发）CSRF Token。幂等：session 中已存在则直接返回，
+     * 避免 GET /me 每次调用都轮换 token 导致并发请求相互 403。
      */
     public String issueCsrfToken(HttpSession session) {
+        Object existing = session.getAttribute("csrfToken");
+        if (existing instanceof String s && !s.isBlank()) {
+            return s;
+        }
         String token = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(random.generateSeed(32));
         session.setAttribute("csrfToken", token);
@@ -121,7 +133,7 @@ public class WebConfig implements WebMvcConfigurer {
             }
             String ip = getClientIp(request);
             long now = System.currentTimeMillis();
-            
+
             RateBucket bucket = buckets.compute(ip, (k, v) -> {
                 if (v == null || now - v.windowStart > WINDOW_MS) {
                     return new RateBucket(now);
@@ -129,7 +141,7 @@ public class WebConfig implements WebMvcConfigurer {
                 v.count.incrementAndGet();
                 return v;
             });
-            
+
             if (bucket.count.get() > MAX_REQUESTS) {
                 response.setStatus(429);
                 response.setContentType("application/json;charset=UTF-8");

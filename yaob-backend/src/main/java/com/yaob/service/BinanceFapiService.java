@@ -11,6 +11,8 @@ import org.springframework.stereotype.Service;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -39,6 +41,10 @@ public class BinanceFapiService {
     // Symbol metadata cache: symbol -> {stepSize, tickSize}
     // 多线程（扫描线程逐用户）并发读写，必须用 ConcurrentHashMap 避免竞态导致的结构损坏/数据不一致
     private final Map<String, Map<String, Double>> symbolMeta = new ConcurrentHashMap<>();
+
+    // [H3修复] 保留 exchangeInfo 返回的 stepSize 原始字符串(如 "0.00001")，
+    // 避免 double 转 String 得到 "1.0E-5" 后按小数位数解析出错。
+    private final Map<String, String> stepSizeRaw = new ConcurrentHashMap<>();
 
     // 币安合约全部交易对集合缓存（用于市值过滤）
     private volatile Set<String> allSymbolsCache = null;
@@ -116,6 +122,7 @@ public class BinanceFapiService {
     public JsonNode exchangeInfo() throws IOException, InterruptedException {
         JsonNode resp = _get("/fapi/v1/exchangeInfo", null, false, null, null);
         symbolMeta.clear();
+        stepSizeRaw.clear();
         if (resp.has("symbols")) {
             for (JsonNode s : resp.get("symbols")) {
                 String sym = s.get("symbol").asText();
@@ -134,6 +141,8 @@ public class BinanceFapiService {
                         String ft = f.get("filterType").asText();
                         if ("LOT_SIZE".equals(ft)) {
                             meta.put("stepSize", f.get("stepSize").asDouble());
+                            // [H3] 保留原始字符串用于精确推导小数位，避免 1e-5 -> "1.0E-5" 位数误判
+                            stepSizeRaw.put(sym, f.get("stepSize").asText());
                         } else if ("PRICE_FILTER".equals(ft)) {
                             meta.put("tickSize", f.get("tickSize").asDouble());
                         }
@@ -319,17 +328,35 @@ public class BinanceFapiService {
         }
         Map<String, Double> meta = symbolMeta.get(symbol);
         double step = (meta != null) ? meta.getOrDefault("stepSize", 0.0) : 0.0;
-        if (step > 0) {
-            double raw = qty / step;
-            double rounded = "up".equals(mode) ? Math.ceil(raw) * step : Math.floor(raw) * step;
-            int dec = 0;
-            String stepStr = String.valueOf(step);
-            if (stepStr.contains(".")) {
-                dec = stepStr.split("\\.")[1].length();
+
+        // [H3修复] 用 BigDecimal 做步长对齐与格式化，彻底规避 double 科学计数法(1e-5 -> "1.0E-5")
+        // 导致的小数位数误判，以及 ceil/floor 浮点误差造成的 -1111 精度错误。
+        BigDecimal stepBd = null;
+        String rawStep = stepSizeRaw.get(symbol);
+        if (rawStep != null && !rawStep.isBlank()) {
+            try {
+                stepBd = new BigDecimal(rawStep);
+            } catch (Exception e) {
+                log.warn("{} stepSize 原始值解析失败: {}", symbol, rawStep);
             }
-            return String.format("%." + dec + "f", rounded);
+        }
+        if (stepBd == null && step > 0) stepBd = BigDecimal.valueOf(step);
+
+        if (stepBd != null && stepBd.signum() > 0) {
+            BigDecimal units = BigDecimal.valueOf(qty).divide(stepBd, 0,
+                    "up".equals(mode) ? RoundingMode.CEILING : RoundingMode.FLOOR);
+            BigDecimal rounded = units.multiply(stepBd);
+            return rounded.setScale(decimalsOfStep(stepBd), RoundingMode.HALF_UP).toPlainString();
         }
         return String.format("%.3f", qty);
+    }
+
+    /** 由步长推导小数位：stripTrailingZeros 后 1E-5 -> scale=-5 取 5 位；1.0 -> 0 位。 */
+    private static int decimalsOfStep(BigDecimal step) {
+        BigDecimal s = step.stripTrailingZeros();
+        if (s.compareTo(BigDecimal.ONE) >= 0) return 0; // 整数步长(含 1E+2 等)无需小数
+        int scale = s.scale();
+        return scale < 0 ? -scale : scale;
     }
 
     // ==================== HTTP + Signing ====================

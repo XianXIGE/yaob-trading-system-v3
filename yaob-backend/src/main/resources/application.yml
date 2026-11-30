@@ -4,7 +4,7 @@ server:
     session:
       cookie:
         http-only: true
-        # 注意：当前部署走 http(150.158.91.2)，若 mis-set secure=true 会导致浏览器不发送 Cookie、登录失效。
+        # 注意：当前部署走 http(生产部署地址按实际环境配置)，若误设 secure=true 会导致浏览器不发送 Cookie、登录失效。
         # 上线 HTTPS 后请改为 true。默认 false 以兼容现网 http。
         secure: ${SERVER_COOKIE_SECURE:false}
         same-site: lax
@@ -22,6 +22,8 @@ spring:
     redis:
       host: localhost
       port: 6380
+      # 口令必须通过环境变量注入；留空仅用于本地无密码 Redis 开发
+      password: ${REDIS_PASSWORD:}
       timeout: 3000ms
   jackson:
     default-property-inclusion: non_null

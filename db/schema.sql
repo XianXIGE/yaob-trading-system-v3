@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS `open_positions` (
   `leverage`     INT          NOT NULL COMMENT '杠杆',
   `tp_ratio`     DECIMAL(10,2) NOT NULL COMMENT '止盈比例(快照)',
   `sl_ratio`     DECIMAL(10,2) NOT NULL COMMENT '止损比例(快照)',
+  `risk_state`   VARCHAR(16)  NULL DEFAULT 'NONE' COMMENT '持仓风控状态: NONE/DEFENSE/RISK',
+  -- [v3.6] G策略参考位（动态计算，与实体 OpenPosition.java 保持一致）
+  `defense_price`  DECIMAL(20,8) NULL COMMENT '参考防守位(止损)',
+  `target_price`   DECIMAL(20,8) NULL COMMENT '参考目标位(止盈)',
+  `protect_price`  DECIMAL(20,8) NULL COMMENT '保护位(移动止损)',
+  `reduce_price`   DECIMAL(20,8) NULL COMMENT '回踩减仓位',
+  -- [v3.13 P0-3] ATR 自适应止损
+  `atr`            DECIMAL(12,8) NULL COMMENT '开仓时ATR(14)，用于后续自适应风控',
+  `atr_stop_price` DECIMAL(20,8) NULL COMMENT '2xATR缓冲后的绝对止损价（更宽，防插针扫损）',
   `status`       VARCHAR(8)   NOT NULL DEFAULT 'OPEN' COMMENT 'OPEN/CLOSED',
   `opened_at`    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `closed_at`    DATETIME     NULL,
@@ -147,16 +156,18 @@ CREATE TABLE IF NOT EXISTS `strategy_stats` (
 
 -- -------------------------------------------------------
 -- 初始管理员账号（修复注册即管理员漏洞后，管理员无法再通过注册创建，
--- 必须在数据库初始化时预置。密码通过 BCrypt 存储，来源：
---   用户名: XJarvis
---   密码:  942693Xw!
--- 如需更换，用 BCrypt 工具生成新哈希替换下方 password_hash。
+-- 必须在数据库初始化时预置。)
+-- 安全要求：下方 password_hash 仅为初始弱口令的 BCrypt 哈希，严禁在生产直接使用！
+--   1) 部署时务必用 BCrypt 工具生成新哈希替换该值（口令由部署时设置，不写入仓库）；
+--   2) 首次登录后立即修改密码；
+--   3) 管理员用户名由部署环境变量 ADMIN_USER 注入，与 application.yml 保持一致。
+-- 重复执行本脚本不会再次提权：已存在账号只同步 VIP 标记，不修改 is_admin。
 -- -------------------------------------------------------
 INSERT INTO `users`
   (`username`, `password_hash`, `is_vip`, `is_admin`, `binance_api_key`, `binance_api_secret`, `auto_trade_enabled`)
 VALUES
   ('XJarvis', '$2a$10$JbKD/z7GMPguEuKx8GsNROKyg5OdQ8NN.oMzlB6osvTT/oLNkmR6y', 1, 1, '', '', 0)
-ON DUPLICATE KEY UPDATE `is_admin` = 1;
+ON DUPLICATE KEY UPDATE `is_vip` = VALUES(`is_vip`);
 
 -- -------------------------------------------------------
 -- 预置策略配置种子数据（A-G 七条默认策略，参数与 UserService.DEFAULT_PARAMS 对齐）

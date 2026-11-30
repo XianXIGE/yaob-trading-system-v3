@@ -9,6 +9,7 @@ import com.yaob.mapper.BacktestResultMapper;
 import com.yaob.service.BacktestRunner;
 import com.yaob.service.UserService;
 import jakarta.servlet.http.HttpSession;
+import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
@@ -37,7 +38,7 @@ public class BacktestController {
 
     /** 触发一次回测，返回回测结果（同步阻塞，长周期可能耗时）。 */
     @PostMapping("/run")
-    public Result<BacktestResult> run(@RequestBody BacktestRequest req, HttpSession session) {
+    public Result<BacktestResult> run(@Valid @RequestBody BacktestRequest req, HttpSession session) {
         User user = userService.getCurrentUser(session);
         if (user == null) throw new BusinessException(401, "未登录");
         if (req.getStrategy() == null || req.getStrategy().isBlank())
@@ -62,17 +63,19 @@ public class BacktestController {
         if (strategy != null && !strategy.isBlank()) {
             list = backtestResultMapper.selectList(
                     new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<BacktestResult>()
+                            .eq(BacktestResult::getUserId, user.getId())
                             .eq(BacktestResult::getStrategy, strategy.toUpperCase())
                             .orderByDesc(BacktestResult::getId));
         } else {
             list = backtestResultMapper.selectList(
                     new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<BacktestResult>()
+                            .eq(BacktestResult::getUserId, user.getId())
                             .orderByDesc(BacktestResult::getId).last("LIMIT 50"));
         }
         return Result.success(list);
     }
 
-    /** 回测/实盘对照摘要：并列展示回测与实盘同策略统计。 */
+    /** 回测/实盘对照摘要：并列展示回测与实盘同策略统计（仅当前用户）。 */
     @GetMapping("/compare")
     public Result<Map<String, Object>> compare(@RequestParam String strategy, HttpSession session) {
         User user = userService.getCurrentUser(session);
@@ -81,6 +84,7 @@ public class BacktestController {
         data.put("strategy", strategy.toUpperCase());
         BacktestResult latest = backtestResultMapper.selectOne(
                 new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<BacktestResult>()
+                        .eq(BacktestResult::getUserId, user.getId())
                         .eq(BacktestResult::getStrategy, strategy.toUpperCase())
                         .orderByDesc(BacktestResult::getId).last("LIMIT 1"));
         data.put("backtest", latest);

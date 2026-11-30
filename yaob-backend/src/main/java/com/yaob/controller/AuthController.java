@@ -7,7 +7,9 @@ import com.yaob.dto.LoginRequest;
 import com.yaob.dto.RegisterRequest;
 import com.yaob.entity.User;
 import com.yaob.service.UserService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
+import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
@@ -27,8 +29,13 @@ public class AuthController {
     private WebConfig webConfig;
 
     @PostMapping("/login")
-    public Result<Map<String, Object>> login(@RequestBody LoginRequest req, HttpSession session) {
+    public Result<Map<String, Object>> login(@Valid @RequestBody LoginRequest req, HttpSession session,
+                                             HttpServletRequest request) {
         User user = userService.login(req.getUsername(), req.getPassword(), session);
+        // 会话固定防护：认证成功后轮换 Session ID（Servlet 3.1+）
+        request.changeSessionId();
+        // 强制签发全新 CSRF Token，避免复用认证前的旧 token
+        session.removeAttribute("csrfToken");
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("username", user.getUsername());
         data.put("is_vip", userService.isVip(user));
@@ -38,10 +45,15 @@ public class AuthController {
     }
 
     @PostMapping("/register")
-    public Result<Map<String, Object>> register(@RequestBody RegisterRequest req, HttpSession session) {
+    public Result<Map<String, Object>> register(@Valid @RequestBody RegisterRequest req, HttpSession session,
+                                                HttpServletRequest request) {
         User user = userService.register(req);
         session.setAttribute("userId", user.getId());
         session.setAttribute("username", user.getUsername());
+        // 会话固定防护：注册即视为认证成功，同样轮换 Session ID
+        request.changeSessionId();
+        // 强制签发全新 CSRF Token
+        session.removeAttribute("csrfToken");
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("username", user.getUsername());
         data.put("is_vip", false);
@@ -68,6 +80,7 @@ public class AuthController {
         data.put("is_vip", userService.isVip(user));
         data.put("is_admin", userService.isAdmin(user));
         data.put("vip_expire_at", user.getVipExpireAt());
+        // issueCsrfToken 已改为幂等：仅在 session 中没有 token 时才签发，避免并发请求相互顶掉 token
         data.put("csrf_token", webConfig.issueCsrfToken(session));
         return Result.success(data);
     }

@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -151,11 +152,16 @@ public class UserService {
             "TRUMPUSDT", "1000PEPEUSDT", "ETCUSDT"
     );
 
+    @Transactional(rollbackFor = Exception.class)
     public User register(RegisterRequest req) {
+        // 防御性判空：Service 是唯一可信边界，不依赖 Controller 的 @Valid
+        if (req == null || req.getUsername() == null || req.getUsername().isBlank()) {
+            throw new BusinessException("用户名不能为空");
+        }
         String username = req.getUsername().trim();
         String password = req.getPassword();
-        if (username.isEmpty() || password == null || password.isEmpty()) {
-            throw new BusinessException("用户名和密码不能为空");
+        if (password == null || password.isBlank()) {
+            throw new BusinessException("密码不能为空");
         }
         if (password.length() < 6) {
             throw new BusinessException("密码至少6位");
@@ -190,7 +196,11 @@ public class UserService {
     }
 
     public User login(String username, String password, HttpSession session) {
-        User user = userMapper.findByUsername(username);
+        // 防御性判空：null 时不得进入 matches/DB 查询，避免 NPE（C5-1）
+        if (username == null || username.isBlank() || password == null || password.isBlank()) {
+            throw new BusinessException("用户名或密码错误");
+        }
+        User user = userMapper.findByUsername(username.trim());
         if (user == null || !passwordEncoder.matches(password, user.getPasswordHash())) {
             throw new BusinessException("用户名或密码错误");
         }
@@ -308,6 +318,13 @@ public class UserService {
     }
 
     public void updateControl(Long userId, BigDecimal openMargin, Integer leverage) {
+        // 唯一可信边界：即使 Controller 未加 @Valid，也必须在此校验资金参数范围（H5）
+        if (openMargin != null && openMargin.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new BusinessException("开仓保证金必须大于0");
+        }
+        if (leverage != null && (leverage < 1 || leverage > 150)) {
+            throw new BusinessException("杠杆必须在1-150之间");
+        }
         User user = userMapper.selectById(userId);
         if (user == null) throw new BusinessException("用户不存在");
         if (openMargin != null) user.setOpenMargin(openMargin);
@@ -345,24 +362,26 @@ public class UserService {
             result.put(key, new LinkedHashMap<>(DEFAULT_PARAMS.get(key)));
         }
         for (StrategyConfig c : configs) {
+            if (c.getStrategy() == null || c.getStrategy().isBlank()) {
+                continue;
+            }
             String sk = c.getStrategy().toUpperCase();
+            // 未知策略 key 也创建桶，避免 result.get(sk) 为 null 时 put 触发 NPE（M5）
+            Map<String, Object> target = result.computeIfAbsent(sk, k -> new LinkedHashMap<>());
             if (c.getParamsJson() != null && !c.getParamsJson().isBlank()) {
                 try {
                     Map<String, Object> params = objectMapper.readValue(c.getParamsJson(),
                             new TypeReference<Map<String, Object>>() {});
-                    Map<String, Object> merged = result.get(sk);
-                    if (merged != null) {
-                        for (String pk : params.keySet()) {
-                            merged.put(pk, params.get(pk));
-                        }
+                    for (String pk : params.keySet()) {
+                        target.put(pk, params.get(pk));
                     }
                 } catch (Exception e) {
                     log.warn("解析策略 {} 参数JSON失败: {}", sk, e.getMessage());
                 }
             }
             // 覆盖 tp_ratio / sl_ratio
-            if (c.getTpRatio() != null) result.get(sk).put("tp_ratio", c.getTpRatio().doubleValue());
-            if (c.getSlRatio() != null) result.get(sk).put("sl_ratio", c.getSlRatio().doubleValue());
+            if (c.getTpRatio() != null) target.put("tp_ratio", c.getTpRatio().doubleValue());
+            if (c.getSlRatio() != null) target.put("sl_ratio", c.getSlRatio().doubleValue());
         }
         return result;
     }

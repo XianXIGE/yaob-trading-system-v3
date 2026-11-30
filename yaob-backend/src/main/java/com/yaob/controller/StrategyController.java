@@ -7,6 +7,7 @@ import com.yaob.entity.User;
 import com.yaob.service.StrategyService;
 import com.yaob.service.UserService;
 import jakarta.servlet.http.HttpSession;
+import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
@@ -42,7 +43,7 @@ public class StrategyController {
     }
 
     @PostMapping("/toggle_strategy")
-    public Result<Map<String, Object>> toggleStrategy(@RequestBody ToggleStrategyRequest req, HttpSession session) {
+    public Result<Map<String, Object>> toggleStrategy(@Valid @RequestBody ToggleStrategyRequest req, HttpSession session) {
         User user = userService.getCurrentUser(session);
         if (user == null) throw new BusinessException(401, "未登录");
         userService.checkVip(user);

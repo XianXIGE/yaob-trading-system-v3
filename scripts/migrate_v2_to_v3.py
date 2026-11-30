@@ -9,13 +9,17 @@
 前置条件：
   1. MySQL 已启动（docker-compose up mysql）
   2. schema.sql 已执行（自动）
-  3. pip install pymysql bcrypt
+  3. pip install pymysql bcrypt cryptography
+  4. 必须设置环境变量 YAOB_ENCRYPTION_KEY（与后端一致），用于加密币安 API Key/Secret。
+     缺失该变量时脚本会拒绝迁移，避免把明文密钥写入数据库。
 """
 
 import json
 import os
 import sys
 import time
+import base64
+import hashlib
 import argparse
 from pathlib import Path
 
@@ -24,6 +28,37 @@ try:
 except ImportError:
     print("请先安装: pip install pymysql")
     sys.exit(1)
+
+# AES-GCM 加密：必须与后端 CryptoUtil 完全兼容
+#   key = SHA256(YAOB_ENCRYPTION_KEY)[0:32]
+#   输出 = Base64(iv 12字节) + ":" + Base64(ciphertext+tag)
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:
+    AESGCM = None
+
+
+def get_encryption_key() -> bytes:
+    """从环境变量读取加密密钥，缺失则拒绝迁移（不提供默认值，避免明文落库）。"""
+    secret = os.getenv("YAOB_ENCRYPTION_KEY")
+    if not secret:
+        print("❌ 缺少环境变量 YAOB_ENCRYPTION_KEY：为保护币安 API 密钥，拒绝以明文落库。")
+        print("   请设置与后端相同的加密密钥后重试：export YAOB_ENCRYPTION_KEY='<your-key>'")
+        sys.exit(1)
+    return hashlib.sha256(secret.encode("utf-8")).digest()
+
+
+def encrypt_secret(plaintext: str, key: bytes) -> str:
+    """AES-256-GCM 加密，输出格式与 Java CryptoUtil 一致：Base64(iv):Base64(ciphertext)。"""
+    if not plaintext:
+        return ""
+    if AESGCM is None:
+        print("❌ 缺少 cryptography 库：请先 pip install cryptography")
+        sys.exit(1)
+    iv = os.urandom(12)
+    aesgcm = AESGCM(key)
+    ct = aesgcm.encrypt(iv, plaintext.encode("utf-8"), None)
+    return base64.b64encode(iv).decode("ascii") + ":" + base64.b64encode(ct).decode("ascii")
 
 # =====================================================
 # v2 默认策略参数（从 app.py _default_params 精确翻译）
@@ -64,11 +99,12 @@ def load_json(path: Path, default=None):
     return default if default is not None else {}
 
 
-def migrate(v2_dir: Path, mysql_config: dict):
+def migrate(v2_dir: Path, mysql_config: dict, encryption_key: bytes):
     print("=" * 60)
     print("妖币系统 V2 -> V3 数据迁移")
     print(f"  源目录: {v2_dir}")
     print(f"  MySQL:  {mysql_config['host']}:{mysql_config['port']}")
+    print("  密钥加密: AES-GCM（与后端 CryptoUtil 兼容）")
     print("=" * 60)
 
     # 连接 MySQL
@@ -143,7 +179,8 @@ def migrate(v2_dir: Path, mysql_config: dict):
                                    margin_mode, open_margin, leverage, exclude_large_cap)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, (username, password_hash, is_vip, vip_expire_dt, is_admin,
-                  api_key, api_secret, auto_trade, margin_mode, open_margin, leverage, exclude_large))
+                  encrypt_secret(api_key, encryption_key), encrypt_secret(api_secret, encryption_key),
+                  auto_trade, margin_mode, open_margin, leverage, exclude_large))
             user_id = cursor.lastrowid
             print(f"  ✅ 用户 {username} -> id={user_id}")
 
@@ -345,9 +382,16 @@ if __name__ == "__main__":
     parser.add_argument("--mysql-host", default="127.0.0.1")
     parser.add_argument("--mysql-port", type=int, default=3307)
     parser.add_argument("--mysql-user", default="yaob")
-    parser.add_argument("--mysql-password", default="yaob_pass_2026")
+    parser.add_argument("--mysql-password", default=os.getenv("DB_PASSWORD"),
+                        help="数据库密码，默认从环境变量 DB_PASSWORD 读取；未设置则必须显式传入")
     parser.add_argument("--mysql-db", default="yaob_v3")
     args = parser.parse_args()
+
+    if not args.mysql_password:
+        print("❌ 未指定数据库密码：请设置环境变量 DB_PASSWORD 或使用 --mysql-password 参数")
+        sys.exit(1)
+
+    encryption_key = get_encryption_key()
 
     v2_dir = Path(args.v2_dir)
     if not v2_dir.exists():
@@ -362,4 +406,4 @@ if __name__ == "__main__":
         "database": args.mysql_db,
     }
 
-    migrate(v2_dir, mysql_config)
+    migrate(v2_dir, mysql_config, encryption_key)

@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS `market_data` (
 -- 2) 回测结果归档表（回测/实盘双通道: 回测结论持久化）
 CREATE TABLE IF NOT EXISTS `backtest_results` (
   `id`           BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id`      BIGINT NULL COMMENT '归属用户ID（数据隔离：查询必须按此字段过滤）',
   `strategy`     VARCHAR(8) NOT NULL COMMENT '策略A-H',
   `params_json`  TEXT NULL COMMENT '策略参数快照',
   `symbol`       VARCHAR(32) NOT NULL COMMENT '标的交易对',
@@ -45,16 +46,53 @@ CREATE TABLE IF NOT EXISTS `backtest_results` (
   `status`        VARCHAR(16) NOT NULL DEFAULT 'COMPLETED' COMMENT 'RUNNING/COMPLETED/FAILED',
   `created_at`    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  KEY `idx_bt_strategy` (`strategy`)
+  KEY `idx_bt_strategy` (`strategy`),
+  KEY `idx_bt_user` (`user_id`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='回测结果归档表';
 
--- 3) open_positions 新增 ATR 自适应止损字段 (v3.13 P0-3)
--- MySQL 8.0 不支持 ADD COLUMN IF NOT EXISTS (MariaDB 语法)，故用两条条件 ADD。
--- 幂等：列已存在则跳过（用 stored procedure + information_schema 判断并动态执行）。
+-- 2.1) 兼容已有 backtest_results 表：幂等补 user_id 列与索引（旧库升级路径）
+SET @has_bt_user = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='backtest_results' AND column_name='user_id');
+SET @sql_bt_user = IF(@has_bt_user=0, 'ALTER TABLE `backtest_results` ADD COLUMN `user_id` BIGINT NULL COMMENT ''归属用户ID（数据隔离：查询必须按此字段过滤）''', 'SELECT ''backtest_results.user_id exists''');
+PREPARE st_bt FROM @sql_bt_user; EXECUTE st_bt; DEALLOCATE PREPARE st_bt;
+
+-- 索引同样幂等：已存在则跳过；历史 user_id 为 NULL 的行对任何用户都不可见，符合隔离预期
+SET @has_bt_user_idx = (SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='backtest_results' AND index_name='idx_bt_user');
+SET @sql_bt_user_idx = IF(@has_bt_user_idx=0, 'CREATE INDEX `idx_bt_user` ON `backtest_results` (`user_id`, `id`)', 'SELECT ''idx_bt_user exists''');
+PREPARE st_bt_idx FROM @sql_bt_user_idx; EXECUTE st_bt_idx; DEALLOCATE PREPARE st_bt_idx;
+
+-- 3) open_positions 补齐风控参考位与 ATR 自适应止损字段 (v3.6 / v3.13 P0-3)
+-- MySQL 8.0 不支持 ADD COLUMN IF NOT EXISTS (MariaDB 语法)，故用 information_schema 判断 + 动态 SQL。
+-- 幂等：列已存在则跳过。
+-- 重要：不再使用 AFTER `reduce_price` / AFTER `atr` 位置依赖——旧库可能不存在这些前置列，
+--       会导致 ALTER 失败。新列统一追加到表末尾，字段顺序对 MyBatis-Plus 按名映射无影响。
 SET @db = DATABASE();
-SET @col1 = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='atr');
-SET @col2 = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='atr_stop_price');
-SET @s1 = IF(@col1=0, 'ALTER TABLE `open_positions` ADD COLUMN `atr` DECIMAL(12,8) NULL COMMENT ''开仓时ATR(14)'' AFTER `reduce_price`', 'SELECT ''atr exists''');
-SET @s2 = IF(@col2=0, 'ALTER TABLE `open_positions` ADD COLUMN `atr_stop_price` DECIMAL(20,8) NULL COMMENT ''2xATR缓冲止损绝对价'' AFTER `atr`', 'SELECT ''atr_stop_price exists''');
-PREPARE st1 FROM @s1; EXECUTE st1; DEALLOCATE PREPARE st1;
-PREPARE st2 FROM @s2; EXECUTE st2; DEALLOCATE PREPARE st2;
+
+-- 3.1 v3.6 G策略参考位（先补 5 列）
+SET @has_risk_state = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='risk_state');
+SET @sql_risk_state = IF(@has_risk_state=0, 'ALTER TABLE `open_positions` ADD COLUMN `risk_state` VARCHAR(16) NULL DEFAULT ''NONE'' COMMENT ''持仓风控状态: NONE/DEFENSE/RISK''', 'SELECT ''risk_state exists''');
+PREPARE st FROM @sql_risk_state; EXECUTE st; DEALLOCATE PREPARE st;
+
+SET @has_defense_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='defense_price');
+SET @sql_defense_price = IF(@has_defense_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `defense_price` DECIMAL(20,8) NULL COMMENT ''参考防守位(止损)''', 'SELECT ''defense_price exists''');
+PREPARE st FROM @sql_defense_price; EXECUTE st; DEALLOCATE PREPARE st;
+
+SET @has_target_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='target_price');
+SET @sql_target_price = IF(@has_target_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `target_price` DECIMAL(20,8) NULL COMMENT ''参考目标位(止盈)''', 'SELECT ''target_price exists''');
+PREPARE st FROM @sql_target_price; EXECUTE st; DEALLOCATE PREPARE st;
+
+SET @has_protect_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='protect_price');
+SET @sql_protect_price = IF(@has_protect_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `protect_price` DECIMAL(20,8) NULL COMMENT ''保护位(移动止损)''', 'SELECT ''protect_price exists''');
+PREPARE st FROM @sql_protect_price; EXECUTE st; DEALLOCATE PREPARE st;
+
+SET @has_reduce_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='reduce_price');
+SET @sql_reduce_price = IF(@has_reduce_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `reduce_price` DECIMAL(20,8) NULL COMMENT ''回踩减仓位''', 'SELECT ''reduce_price exists''');
+PREPARE st FROM @sql_reduce_price; EXECUTE st; DEALLOCATE PREPARE st;
+
+-- 3.2 v3.13 P0-3 ATR 自适应止损（2 列）
+SET @has_atr = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='atr');
+SET @sql_atr = IF(@has_atr=0, 'ALTER TABLE `open_positions` ADD COLUMN `atr` DECIMAL(12,8) NULL COMMENT ''开仓时ATR(14)，用于后续自适应风控''', 'SELECT ''atr exists''');
+PREPARE st FROM @sql_atr; EXECUTE st; DEALLOCATE PREPARE st;
+
+SET @has_atr_stop_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='atr_stop_price');
+SET @sql_atr_stop_price = IF(@has_atr_stop_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `atr_stop_price` DECIMAL(20,8) NULL COMMENT ''2xATR缓冲后的绝对止损价（更宽，防插针扫损）''', 'SELECT ''atr_stop_price exists''');
+PREPARE st FROM @sql_atr_stop_price; EXECUTE st; DEALLOCATE PREPARE st;

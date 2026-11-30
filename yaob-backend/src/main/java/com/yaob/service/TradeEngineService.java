@@ -60,18 +60,25 @@ public class TradeEngineService {
     // 运行时状态: userId -> runtime
     private final Map<Long, RuntimeState> runtimeMap = new ConcurrentHashMap<>();
 
-    /** 止损冷却: symbol -> 冷却截止时间戳(epoch ms)。止损平仓后短期内禁止再次开仓, 避免同一币反复止损(PROM坏洞)。 */
+    /** 止损冷却: "userId:symbol" -> 冷却截止时间戳(epoch ms)。止损平仓后短期内禁止再次开仓, 避免同一币反复止损(PROM坏洞)。
+     *  [H2修复] key 必须带 userId：原先只用 symbol，A 用户止损会把 B 用户同一币也锁死(跨用户污染)。 */
     private final Map<String, Long> slCooldownEnds = new ConcurrentHashMap<>();
     private static final long SL_COOLDOWN_MS = 30 * 60 * 1000L; // 30分钟
 
-    /** [v3.14 P1-假突破过滤] 近期止损次数: symbol -> 近 FACADE_WINDOW_MS 内的止损时间戳队列(升序)。
+    /** [v3.14 P1-假突破过滤] 近期止损次数: "userId:symbol" -> 近 FACADE_WINDOW_MS 内的止损时间戳队列(升序)。
      *  JASMY 类“假突破专业户”币种常跨小时反复触发同一方向信号并被扫损,
      *  仅靠 30 分钟冷却治标不治本。此处做跨窗口记忆: 近 N 小时内止损 >= FACADE_MIN_SLS 次的币,
-     *  自动移出候选池(防反复假突破), 直到窗口内不再高频止损才恢复入场资格。 */
+     *  自动移出候选池(防反复假突破), 直到窗口内不再高频止损才恢复入场资格。
+     *  [H2修复] 同样按 userId 隔离，避免一个用户的止损记录污染其他用户的候选池。 */
     private final Map<String, java.util.ArrayDeque<Long>> slFreqWindow = new ConcurrentHashMap<>();
     private static final long FACADE_WINDOW_MS = 4 * 60 * 60 * 1000L; // 4小时窗口
     private static final int FACADE_MIN_SLS = 2;                        // 窗口内止损>=2次则判定假突破币
     private static final long FACADE_BAR_MS = 30 * 60 * 1000L;          // 与冷却对齐的检查粒度
+
+    /** [H2修复] 止损冷却/假突破记忆的统一 key 生成：按用户隔离 */
+    private static String slKey(Long userId, String symbol) {
+        return (userId == null ? "null" : userId.toString()) + ":" + symbol;
+    }
 
     /**
      * 候选池检测线程池（复用，避免每次扫描新建/销毁 16-48 线程）。
@@ -171,10 +178,11 @@ public class TradeEngineService {
 
     // ============ [v3.14 P1-假突破过滤] 近期高频止损币记忆 ============
 
-    /** 记录一次止损时间戳, 并清理窗口外过期记录, 返回窗口内止损次数(含本次)。 */
-    private int recordSlFreq(String sym0, long now) {
+    /** 记录一次止损时间戳, 并清理窗口外过期记录, 返回窗口内止损次数(含本次)。[H2] 按 userId 隔离 */
+    private int recordSlFreq(Long userId, String sym0, long now) {
         if (sym0 == null) return 0;
-        java.util.ArrayDeque<Long> q = slFreqWindow.computeIfAbsent(sym0, k -> new java.util.ArrayDeque<>());
+        String key = slKey(userId, sym0);
+        java.util.ArrayDeque<Long> q = slFreqWindow.computeIfAbsent(key, k -> new java.util.ArrayDeque<>());
         synchronized (q) {
             // 先进先出, 清掉窗口外的时间戳
             while (!q.isEmpty() && (now - q.peekFirst()) > FACADE_WINDOW_MS) {
@@ -186,15 +194,15 @@ public class TradeEngineService {
                 q.pollFirst();
             }
             int cnt = q.size();
-            log.info("[假突破过滤] {} 近{}h止损次数 -> {}", sym0, FACADE_WINDOW_MS / 3600000L, cnt);
+            log.info("[假突破过滤] user={} {} 近{}h止损次数 -> {}", userId, sym0, FACADE_WINDOW_MS / 3600000L, cnt);
             return cnt;
         }
     }
 
-    /** 判断币种是否为“近期高频止损”(假突破币): 近窗口内止损 >= FACADE_MIN_SLS 次。 */
-    private boolean isFacadeCoin(String sym0, long now) {
+    /** 判断币种是否为“近期高频止损”(假突破币): 近窗口内止损 >= FACADE_MIN_SLS 次。[H2] 按 userId 隔离 */
+    private boolean isFacadeCoin(Long userId, String sym0, long now) {
         if (sym0 == null) return false;
-        java.util.ArrayDeque<Long> q = slFreqWindow.get(sym0);
+        java.util.ArrayDeque<Long> q = slFreqWindow.get(slKey(userId, sym0));
         if (q == null) return false;
         synchronized (q) {
             while (!q.isEmpty() && (now - q.peekFirst()) > FACADE_WINDOW_MS) {
@@ -237,7 +245,7 @@ public class TradeEngineService {
 
     // ==================== Scan Loop ====================
 
-    /** 轻量级持仓刷新：每10秒更新账户资产和持仓（不等完整扫描） */
+    /** 轻量级持仓刷新：每30秒更新账户资产和持仓（不等完整扫描，与下方 sleep 30_000 一致） */
     public void positionRefreshLoop() {
         while (true) {
             try {
@@ -252,11 +260,13 @@ public class TradeEngineService {
                             updateAccountAndPositions(rt, user);
                         }
                     } catch (Exception e) {
-                        // 静默失败，不打扰主日志
+                        // [L7] 不中断主循环，但记录上下文便于排查（如解密失败/账户接口限流）
+                        log.warn("[refresh:{}] 更新账户/持仓失败: {}", user.getUsername(), e.getMessage());
                     }
                 }
             } catch (Exception e) {
-                // ignore
+                // [L7] 不中断主循环，记录整轮异常摘要
+                log.warn("[refresh] 持仓刷新整轮异常: {}", e.getMessage());
             }
             try {
                 Thread.sleep(30_000); // [v3.8.1 防封] 30秒刷新一次(原10秒)——降低币安账户接口请求频率, 防止IP再被风控封禁
@@ -295,7 +305,8 @@ public class TradeEngineService {
                                     tk.put(sym0, m);
                                 }
                             } catch (Exception e) {
-                                // 单币拉价失败跳过, 不影响其他持仓
+                                // [L7] 单币拉价失败跳过, 不影响其他持仓；记录 symbol 便于定位
+                                log.warn("[auto-close:{}] {} 15秒拉价失败: {}", user.getUsername(), sym0, e.getMessage());
                             }
                         }
                         if (!tk.isEmpty()) {
@@ -307,7 +318,8 @@ public class TradeEngineService {
                     }
                 }
             } catch (Exception e) {
-                // ignore
+                // [L7] 不中断主循环，记录整轮异常摘要
+                log.warn("[auto-close] 15秒平价整轮异常: {}", e.getMessage());
             }
             try {
                 Thread.sleep(15_000); // 15秒高频平价
@@ -340,7 +352,8 @@ public class TradeEngineService {
                     }));
                 }
                 for (java.util.concurrent.Future<?> f : futures) {
-                    try { f.get(); } catch (Exception e) { /* 单个用户失败不影响整体 */ }
+                    // [L7] 单个用户失败不影响整体，但记录摘要(完整堆栈已在 runScan 内日志)
+                    try { f.get(); } catch (Exception e) { log.warn("[scan] 用户扫描任务异常: {}", e.getMessage()); }
                 }
             } catch (Exception e) {
                 log.error("[scan] loop err", e);
@@ -377,13 +390,15 @@ public class TradeEngineService {
 
         // [B1 模拟盘] 确保独立模拟账户(sim_g_paper)始终进入扫描，作为实时跟单模拟盘的宿主
         // （模拟账户无真实API Key, runScan 内会走 SimTradeService.simulate, 不开真实单）
+        // [M3修复] 原先按硬编码 id==SIM_USER_ID(3) 判断，干净库无种子数据时 id 不固定会漏掉模拟盘；
+        //   改为按 username 判断。SIM_USER_ID 常量仅作兼容保留，不再用于身份判断。
         boolean foundSim = false;
         for (User u : traders) {
-            if (u.getId() != null && u.getId() == SimTradeService.SIM_USER_ID) { foundSim = true; break; }
+            if ("sim_g_paper".equals(u.getUsername())) { foundSim = true; break; }
         }
         if (!foundSim) {
             for (User u : all) {
-                if (u.getId() != null && u.getId() == SimTradeService.SIM_USER_ID) {
+                if ("sim_g_paper".equals(u.getUsername())) {
                     traders.add(u);
                     break;
                 }
@@ -399,7 +414,9 @@ public class TradeEngineService {
         Long userId = user.getId();
 
         // [B1 模拟盘] 模拟账户(auto_trade_enabled=0, 无真实API Key)只跑 G 策略模拟交易，不触碰真实资金
-        if (userId != null && userId == SimTradeService.SIM_USER_ID) {
+        // [M3修复] 按 username 判断而非硬编码 id==3；传入真实查询到的 userId 给 SimTradeService，
+        //   避免模拟持仓写死 user_id=3 混入其他用户 Dashboard。
+        if ("sim_g_paper".equals(user.getUsername())) {
             log.info("[SimG] 模拟盘扫描开始 (user_id={})", userId);
             Map<String, Map<String, Object>> simParams = userService.getStrategyParams(userId);
             Map<String, Object> gParams = simParams.get("G") != null ? simParams.get("G") : simParams.get("g");
@@ -410,7 +427,7 @@ public class TradeEngineService {
                     Object sym = t.get("symbol");
                     if (sym != null) tickers.put(sym.toString(), t);
                 }
-                simTradeService.simulate(tickers, gParams);
+                simTradeService.simulate(userId, tickers, gParams);
             } catch (Exception e) {
                 log.error("[SimG] 模拟盘 runScan 异常: {}", e.getMessage());
             }
@@ -556,7 +573,7 @@ public class TradeEngineService {
             //   即使当前有信号也跳过, 避免反复同一币假突破被扫损。此为跨4h记忆性过滤, 配合下方30分钟冷却形成双重防护。
             // 仅当 G 启用时该过滤生效(假突破多发生在 G 日内多空逻辑); 其它策略不受影响。
             boolean facadeGEnabled = Boolean.TRUE.equals(states.get("G"));
-            if (facadeGEnabled && isFacadeCoin(sym, System.currentTimeMillis())) {
+            if (facadeGEnabled && isFacadeCoin(user.getId(), sym, System.currentTimeMillis())) {
                 continue;
             }
 
@@ -571,7 +588,8 @@ public class TradeEngineService {
                     try {
                         sig = strategyDetector.check(sk, sym, tick, p);
                     } catch (Exception e) {
-                        // skip
+                        // [L7] 单币单策略检测失败跳过，不影响其余候选；记录关键上下文
+                        log.warn("[candidates] {} {} 信号检测失败: {}", user.getUsername(), sym, e.getMessage());
                     }
                     if (sig != null) {
                         sig.put("symbol", normSymbol(sym));
@@ -603,7 +621,8 @@ public class TradeEngineService {
         }
         // 等待所有检测完成
         for (java.util.concurrent.Future<?> f : futures) {
-            try { f.get(); } catch (Exception e) { /* 单任务失败不影响整体 */ }
+            // [L7] 单任务失败不影响整体，记录摘要便于定位
+            try { f.get(); } catch (Exception e) { log.warn("[candidates:{}] 检测任务异常: {}", user.getUsername(), e.getMessage()); }
         }
         // 复用线程池，此处不 shutdown（池为类级常驻）
         pool.addAll(concurrentPool);
@@ -617,9 +636,14 @@ public class TradeEngineService {
 
     // ==================== Auto Close Positions =====================
 
+    /**
+     * [H1修复] 加 synchronized：15s 高频平价线程(tpSlFastLoop)与 120s 扫描线程(scanLoop)会并发调用本方法，
+     * 无锁时两线程可同时判断同一持仓为"应平仓"并向币安重复下单/重复归档(一笔变两笔)。
+     * 同步保证同一时刻只有一个线程执行平仓判断；代价是串行化，但单用户持仓量小、可忽略。
+     */
     @Transactional
     @SuppressWarnings("unchecked")
-    private void autoClosePositions(User user, Map<String, Map<String, Object>> tickers,
+    private synchronized void autoClosePositions(User user, Map<String, Map<String, Object>> tickers,
                                      Map<String, Map<String, Object>> params) {
         Long userId = user.getId();
         List<OpenPosition> openPositions = openPositionMapper.findOpenByUserId(userId);
@@ -754,6 +778,25 @@ public class TradeEngineService {
             if (!shouldClose && isGStrat && sl < 0 && entry > 0) {
                 // 价格口径涨跌幅: 多单=(last-entry)/entry, 空单=(entry-last)/entry
                 double pricePct = isLongPos ? (last - entry) / entry * 100 : (entry - last) / entry * 100;
+
+                // [H4修复] ATR自适应止损价优先(仅替代"固定百分比止损"，不影响上面 gDynamic 的结构性防守位)：
+                //   - defense_price：更近的结构性主止损，由 gDynamic 分支优先判断；
+                //   - atr_stop_price：开仓时信号侧落库的 2×ATR 缓冲止损价(更宽、防插针)，作为固定止损的最后防线。
+                //   原先该字段持久化后从未被读取(H4死数据)；现优先用它触发止损，无该值才退回现算 ATR/百分比逻辑。
+                BigDecimal atrStopDec = pos.getAtrStopPrice();
+                if (atrStopDec != null && atrStopDec.doubleValue() > 0) {
+                    double atrStopP = atrStopDec.doubleValue();
+                    boolean atrStopHit = isLongPos ? (last <= atrStopP) : (last >= atrStopP);
+                    if (atrStopHit) {
+                        log.info("[auto-close:{}] {} G-ATR止损价触发 现价{} {} {} (ATR缓冲最后防线)",
+                                user.getUsername(), sym0, String.format("%.6g", last),
+                                isLongPos ? "<=" : ">=", String.format("%.6g", atrStopP));
+                        shouldClose = true;
+                        reason = "sl";
+                    }
+                }
+
+                if (!shouldClose) {
                 // [v3.13.1 P0-G ATR缓冲] G策略价格止损前叠加 ATR 波动缓冲(与 A-F 策略保护机制对齐, 但用价格口径):
                 //   妖币正常插针往往瞬间跌超固定 sl(-5%/-15%), 若偏离开仓价仍在 N×ATR(1h) 范围内则判定为波动而非趋势反转, 暂不扫损。
                 //   仅在固定止损位触及但处于 ATR 带宽内时生效; 持续突破 ATR 上限或 ATR 计算失败则正常止损。
@@ -796,6 +839,7 @@ public class TradeEngineService {
                     shouldClose = true;
                     reason = "sl";
                 }
+                } // end if(!shouldClose) —— 无有效 atr_stop_price 时退回现算 ATR/百分比止损
             } else if (!shouldClose && tp > 0 && ratio >= tp) {
                 log.info("[auto-close:{}] {} 止盈 ratio={}% >= tp={}", user.getUsername(), sym0, String.format("%.2f", ratio), tp);
                 shouldClose = true;
@@ -955,11 +999,11 @@ public class TradeEngineService {
                         // 完全平仓，归档记录
                         // [止损冷却] 止损平仓后记录该币冷却截止时间, 短期内禁止再次开仓(避免同一币反复止损)
                         if ("sl".equals(reason)) {
-                            slCooldownEnds.put(sym0, System.currentTimeMillis() + SL_COOLDOWN_MS);
-                            log.info("[auto-close:{}] {} 止损冷却计时 {} 分钟", user.getUsername(), sym0, SL_COOLDOWN_MS / 60000);
+                            slCooldownEnds.put(slKey(userId, sym0), System.currentTimeMillis() + SL_COOLDOWN_MS);
+                            log.info("[auto-close:{}] {} 止损冷却计时 {} 分钟(按用户隔离)", user.getUsername(), sym0, SL_COOLDOWN_MS / 60000);
 
                             // [v3.14 P1-假突破过滤] 记录本次止损时间戳, 统计近窗口内高频止损次数
-                            recordSlFreq(sym0, System.currentTimeMillis());
+                            recordSlFreq(userId, sym0, System.currentTimeMillis());
                         }
                         closePositionRecord(pos, BigDecimal.valueOf(last), reason,
                                 BigDecimal.valueOf(pnl), BigDecimal.valueOf(ratio), userId);
@@ -1046,7 +1090,7 @@ public class TradeEngineService {
         // 单日亏损熔断检查
         double dailyLoss = getDailyLoss(user, rt);
         double totalAssets = rt.accountTotalAssets != null ? rt.accountTotalAssets.doubleValue() : 0;
-        double maxDailyLoss = totalAssets * DAILY_LOSS_CIRCUIT_BREAKER_RATIO; // 2% 熔断
+        double maxDailyLoss = totalAssets * DAILY_LOSS_CIRCUIT_BREAKER_RATIO; // 5% 熔断(与 DAILY_LOSS_CIRCUIT_BREAKER_RATIO=0.05 一致)
         // [v3.6] 手动熔断解除开关 circuit_breaker_override：管理员可临时强制解除熔断恢复交易（1=恢复）。
         boolean breakerOverride = Boolean.TRUE.equals(user.getCircuitBreakerOverride());
         if (!breakerOverride && totalAssets > 0 && dailyLoss <= -maxDailyLoss) {
@@ -1164,8 +1208,8 @@ public class TradeEngineService {
 
             if (held.contains(sym0)) continue;
 
-            // [止损冷却] 该币止损平仓后处于冷却期内, 跳过开仓(避免同一币反复止损)
-            Long end = slCooldownEnds.get(sym0);
+            // [止损冷却] 该币止损平仓后处于冷却期内, 跳过开仓(避免同一币反复止损)[H2] 按用户隔离
+            Long end = slCooldownEnds.get(slKey(userId, sym0));
             if (end != null && end > System.currentTimeMillis()) {
                 cand.put("unopen_reason", String.format("止损冷却中(剩%d分)", (end - System.currentTimeMillis()) / 60000 + 1));
                 log.info("[auto-trade:{}] {} 止损冷却中, 跳过开仓", user.getUsername(), sym0);
@@ -1187,7 +1231,13 @@ public class TradeEngineService {
             double riskSlRatio = 0;
             if (riskP != null) riskSlRatio = getParamDouble(riskP, "sl_ratio");
             double thisRisk = effOpenMargin * Math.abs(riskSlRatio) / 100.0;
-            double minRiskFloor = effOpenMargin * Math.abs(riskSlRatio) / 100.0; // effOpenMargin 档位保底风险
+            // [C5-3修复] 原 minRiskFloor 与 thisRisk 表达式完全相同，导致 max(...) >= thisRisk 恒成立、判断永 false。
+            // 产品意图：以"默认 5U 保证金档位"对应的止损额作为保底风险，使小账户也能按默认档位正常开仓；
+            // 只有当用户自定义档位风险同时超过"总资产1%"和"默认档位风险"时才拦截(档位远超账户承受能力)。
+            double minRiskFloor = new BigDecimal("5.00")
+                    .multiply(BigDecimal.valueOf(Math.abs(riskSlRatio)))
+                    .divide(BigDecimal.valueOf(100))
+                    .doubleValue();
             double maxSingleRisk = Math.max(totalAssetsNow * 0.01, minRiskFloor);
             if (totalAssetsNow > 0 && thisRisk > maxSingleRisk) {
                 cand.put("unopen_reason", String.format("单笔风险超限(%s>%s)", fmt(thisRisk), fmt(maxSingleRisk)));

@@ -6,6 +6,7 @@ import com.yaob.dto.ControlRequest;
 import com.yaob.entity.User;
 import com.yaob.service.UserService;
 import jakarta.servlet.http.HttpSession;
+import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
@@ -20,7 +21,7 @@ public class TradeController {
     private UserService userService;
 
     @PostMapping("/control")
-    public Result<Void> control(@RequestBody ControlRequest req, HttpSession session) {
+    public Result<Void> control(@Valid @RequestBody ControlRequest req, HttpSession session) {
         User user = userService.getCurrentUser(session);
         if (user == null) throw new BusinessException(401, "未登录");
         userService.checkVip(user);

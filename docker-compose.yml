@@ -13,7 +13,8 @@ services:
       MYSQL_USER: yaob
       MYSQL_PASSWORD: ${DB_PASSWORD}
     ports:
-      - "3307:3306"
+      # 仅绑定回环地址：数据库不应对公网暴露，容器间通信走 yaob-net
+      - "127.0.0.1:3307:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
@@ -37,12 +38,17 @@ services:
     container_name: yaob-redis
     restart: always
     ports:
-      - "6380:6379"
+      # 仅绑定回环地址：Redis 不应对公网暴露，容器间通信走 yaob-net
+      - "127.0.0.1:6380:6379"
+    environment:
+      # 口令从 .env 注入，禁止写入仓库；未设置时 redis-server 会因缺少参数启动失败
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru --requirepass ${REDIS_PASSWORD}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # 通过 REDISCLI_AUTH 传入口令，避免命令行 -a 泄露告警
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -66,11 +72,13 @@ services:
       SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
       FAPI_PROXY: http://host.docker.internal:10809
       ADMIN_USER: ${ADMIN_USER}
       YAOB_ENCRYPTION_KEY: ${YAOB_ENCRYPTION_KEY}
       COINGECKO_PROXY: http://host.docker.internal:10809
     ports:
+      # 生产环境请在防火墙/安全组限制 8101 仅允许 nginx 所在主机访问，避免后端 API 直接公网暴露
       - "8101:8100"
     extra_hosts:
       - "host.docker.internal:host-gateway"

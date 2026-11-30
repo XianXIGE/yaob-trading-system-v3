@@ -20,6 +20,9 @@ public class BacktestResult {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    @TableField("user_id")
+    private Long userId;        // 归属用户ID（数据隔离：查询必须按此字段过滤）
+
     private String strategy;        // A-H
 
     @TableField("params_json")

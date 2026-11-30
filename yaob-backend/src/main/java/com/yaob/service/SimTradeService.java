@@ -28,7 +28,8 @@ import java.util.Map;
 @Service
 public class SimTradeService {
 
-    /** 模拟账户固定 user_id（对应 users.username=sim_g_paper，auto_trade_enabled=0） */
+    /** [M3] 兼容常量：仅作历史默认展示使用，不再参与身份判断或持仓归属。
+     *  实际 user_id 由调用方按 username="sim_g_paper" 查询后传入 simulate(userId,...)。 */
     public static final long SIM_USER_ID = 3L;
     /** 模拟账户 G 策略固定杠杆 */
     private static final int SIM_LEVERAGE = 10;
@@ -47,10 +48,11 @@ public class SimTradeService {
     /**
      * 每轮真实行情扫描后调用：先平仓再开仓，模拟 G 策略全流程。
      *
+     * @param simUserId 模拟账户真实 user_id（由调用方按 username=sim_g_paper 查询得到）
      * @param tickers 本轮真实全市场行情（与实盘同一份）
      * @param gParams 模拟账户的 G 策略参数（含 tp_ratio/sl_ratio/ema/vol 等）
      */
-    public void simulate(Map<String, Map<String, Object>> tickers, Map<String, Object> gParams) {
+    public void simulate(Long simUserId, Map<String, Map<String, Object>> tickers, Map<String, Object> gParams) {
         try {
             log.info("[SimG] simulate: 行情{}币, G参数={}", tickers.size(), gParams == null ? "NULL" : gParams.keySet());
         // 诊断：打印一个样本 ticker 的字段，确认 quoteVolume/lastPrice 字段名与类型
@@ -69,18 +71,18 @@ public class SimTradeService {
             strategyDetector.refreshBtcTrend();
 
             // 1. 先平仓（用实时价对比参考位 / 固定 tp-sl）
-            closeStep(tickers);
+            closeStep(simUserId, tickers);
 
             // 2. 再开仓（检测 G 信号，模拟建仓）
-            openStep(tickers, gParams);
+            openStep(simUserId, tickers, gParams);
         } catch (Exception e) {
             log.warn("[SimG] 模拟盘扫描异常: {}", e.getMessage());
         }
     }
 
     /** 平仓步骤：遍历模拟账户 OPEN 持仓，用实时价判断是否触发平仓 */
-    private void closeStep(Map<String, Map<String, Object>> tickers) {
-        List<OpenPosition> open = listOpen();
+    private void closeStep(Long simUserId, Map<String, Map<String, Object>> tickers) {
+        List<OpenPosition> open = listOpen(simUserId);
         for (OpenPosition pos : open) {
             try {
                 Map<String, Object> tick = tickers.get(normSymbolKey(pos.getSymbol()));
@@ -123,7 +125,7 @@ public class SimTradeService {
                 }
 
                 if (reason != null) {
-                    closePosition(pos, exitPrice, reason, cur, pnlRatioPct);
+                    closePosition(simUserId, pos, exitPrice, reason, cur, pnlRatioPct);
                 }
             } catch (Exception e) {
                 log.warn("[SimG] 平仓检测异常 {}: {}", pos.getSymbol(), e.getMessage());
@@ -132,8 +134,8 @@ public class SimTradeService {
     }
 
     /** 开仓步骤：检测 G 信号，未满仓则模拟建仓 */
-    private void openStep(Map<String, Map<String, Object>> tickers, Map<String, Object> gParams) {
-        int current = countOpen();
+    private void openStep(Long simUserId, Map<String, Map<String, Object>> tickers, Map<String, Object> gParams) {
+        int current = countOpen(simUserId);
         if (current >= SIM_MAX_POSITIONS) return;
 
         log.info("[SimG] 开仓检测: 候选{}币, 当前持仓{} (gParams={})", tickers.size(), current,
@@ -151,7 +153,7 @@ public class SimTradeService {
             try {
                 // 用完整 symbol（BTCUSDT 等）检测，checkG 内部会拉 1h K线
                 Map<String, Object> sig = strategyDetector.check("G", sym, tick, gParams);
-                if (sig != null && alreadyHave(sym) == false) {
+                if (sig != null && alreadyHave(simUserId, sym) == false) {
                     sig.put("symbol", sym);
                     sig.put("current_price", getDouble(tick, "lastPrice"));
                     double pr = getDouble(tick, "priceChangePercent") / 100.0;
@@ -166,13 +168,14 @@ public class SimTradeService {
         log.info("[SimG] 开仓检测结果: 量能达标{}币, 命中G信号{}个", passCount, signalCount);
         if (signals.isEmpty()) return;
 
-        // 按 priority 降序取前 N 个
+        // [C5-4修复] 按 priority 降序取前 N 个（择优取涨幅/优先级最高者）。
+        // 原比较器 Double.compare(a,b) 是升序，实际取到最弱信号；对调 a/b 参数改为降序。
         signals.sort((a, b) -> Double.compare(
-                a.get("priority") instanceof Number ? ((Number) a.get("priority")).doubleValue() : 0,
-                b.get("priority") instanceof Number ? ((Number) b.get("priority")).doubleValue() : 0));
+                b.get("priority") instanceof Number ? ((Number) b.get("priority")).doubleValue() : 0,
+                a.get("priority") instanceof Number ? ((Number) a.get("priority")).doubleValue() : 0));
         for (Map<String, Object> sig : signals) {
             if (current >= SIM_MAX_POSITIONS) break;
-            openPosition(sig);
+            openPosition(simUserId, sig);
             current++;
         }
     }
@@ -180,7 +183,7 @@ public class SimTradeService {
     /** 模拟建仓（写 open_positions，不调币安下单）
      *  完全对齐实盘口径：qty = openMargin × leverage / price，
      *  margin = SIM_OPEN_MARGIN(5U)，并扣除开仓手续费(Taker 0.05%)计入浮亏。 */
-    private void openPosition(Map<String, Object> sig) {
+    private void openPosition(Long simUserId, Map<String, Object> sig) {
         String sym = (String) sig.get("symbol");
         String dir = (String) sig.get("direction");
         double cur = sig.get("current_price") instanceof Number
@@ -191,7 +194,7 @@ public class SimTradeService {
         double qty = SIM_OPEN_MARGIN.doubleValue() * SIM_LEVERAGE / cur;
 
         OpenPosition op = new OpenPosition();
-        op.setUserId(SIM_USER_ID);
+        op.setUserId(simUserId);
         op.setSymbol(sym);
         op.setStrategy("G");
         op.setDirection(dir);
@@ -222,7 +225,7 @@ public class SimTradeService {
      *   priceMove% = 价格变动百分(带方向)；assetPnl = qty × (exit-entry)×符号；
      *   margin = openMargin(5U)；保证金收益率 ratio = assetPnl / margin × 100；
      *   pnl = assetPnl - 开仓手续费 - 平仓手续费(Taker 0.05% × 名义价值)。 */
-    private void closePosition(OpenPosition pos, double exitPrice, String reason,
+    private void closePosition(Long simUserId, OpenPosition pos, double exitPrice, String reason,
                                double cur, double priceMovePct) {
         double entry = pos.getEntryPrice().doubleValue();
         boolean isLong = "LONG".equalsIgnoreCase(pos.getDirection());
@@ -243,7 +246,7 @@ public class SimTradeService {
         double ratio = SIM_OPEN_MARGIN.doubleValue() > 0 ? pnl / SIM_OPEN_MARGIN.doubleValue() * 100.0 : 0.0;
 
         TradeHistory th = new TradeHistory();
-        th.setUserId(SIM_USER_ID);
+        th.setUserId(simUserId);
         th.setPositionId(pos.getId());
         th.setSymbol(pos.getSymbol());
         th.setStrategy("G");
@@ -272,21 +275,21 @@ public class SimTradeService {
                 pos.getDirection(), pos.getSymbol(), round4(exitPrice), reason, round4(pnl), String.format("%.1f", ratio), round4(fees));
     }
 
-    private List<OpenPosition> listOpen() {
+    private List<OpenPosition> listOpen(Long simUserId) {
         return openPositionMapper.selectList(new LambdaQueryWrapper<OpenPosition>()
-                .eq(OpenPosition::getUserId, SIM_USER_ID)
+                .eq(OpenPosition::getUserId, simUserId)
                 .eq(OpenPosition::getStatus, "OPEN"));
     }
 
-    private int countOpen() {
+    private int countOpen(Long simUserId) {
         return Math.toIntExact(openPositionMapper.selectCount(new LambdaQueryWrapper<OpenPosition>()
-                .eq(OpenPosition::getUserId, SIM_USER_ID)
+                .eq(OpenPosition::getUserId, simUserId)
                 .eq(OpenPosition::getStatus, "OPEN")));
     }
 
-    private boolean alreadyHave(String sym) {
+    private boolean alreadyHave(Long simUserId, String sym) {
         return openPositionMapper.selectCount(new LambdaQueryWrapper<OpenPosition>()
-                .eq(OpenPosition::getUserId, SIM_USER_ID)
+                .eq(OpenPosition::getUserId, simUserId)
                 .eq(OpenPosition::getSymbol, sym)
                 .eq(OpenPosition::getStatus, "OPEN")) > 0;
     }

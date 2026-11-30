@@ -41,7 +41,7 @@ public class ScanScheduler {
             log.info("扫描线程开始运行");
             tradeEngine.scanLoop();
         });
-        // 线程2：轻量级持仓刷新（每10秒更新资产和持仓当前价）
+        // 线程2：轻量级持仓刷新（每30秒更新资产和持仓当前价；12s 为启动延迟，循环内 sleep 30_000）
         executor.submit(() -> {
             try { Thread.sleep(12_000); } catch (InterruptedException e) {
                 Thread.currentThread().interrupt(); return;

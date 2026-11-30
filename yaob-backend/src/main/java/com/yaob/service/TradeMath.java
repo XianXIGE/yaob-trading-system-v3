@@ -54,6 +54,8 @@ public final class TradeMath {
 
     /** 计算EMA: 用前N根均值做种子, 逐根迭代 */
     public static double emaVal(double[] closes, int period) {
+        // [M5修复] 空数组防御：避免 closes[-1] 越界（新币/交易所返回空K线场景）
+        if (closes == null || closes.length == 0) return 0;
         if (closes.length < period) return closes[closes.length - 1];
         double k = 2.0 / (period + 1);
         double e = 0;

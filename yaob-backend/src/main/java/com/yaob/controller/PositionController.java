@@ -50,6 +50,7 @@ public class PositionController {
     public Result<String> closePosition(@RequestBody Map<String, Object> body, HttpSession session) {
         User user = userService.getCurrentUser(session);
         if (user == null) throw new BusinessException(401, "未登录");
+        userService.checkVip(user);
 
         Object symbolObj = body.get("symbol");
         if (symbolObj == null || symbolObj.toString().isBlank()) {

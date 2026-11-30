@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -45,7 +46,15 @@ public class PositionService {
      * 按 symbol 平仓：优先从币安实时账户读取真实持仓直接下平仓单，
      * 不再依赖数据库 open_positions 记录（实盘可能有手动/其他来源的仓库中查不到）。
      * symbol 可能是 "ONG/USDT"(前端normSymbol)或 "ONGUSDT"，统一去掉斜杠对齐币安格式。
+     *
+     * <p>事务说明：本方法内 open_positions / trade_history / strategy_stat 的多次写入
+     * 由 {@code @Transactional(rollbackFor = Exception.class)} 包裹，任一本地写入失败整体回滚。
+     * 已知限制一：币安实际下单是事务边界外的远程调用，远程已成交但本地写库失败时无法自动回滚
+     * 链上成交，需依赖对账/补偿任务处理（不在本次范围）。
+     * 已知限制二：Hedge 双向持仓按净额(amt 累加)平仓，仅下一个平仓单，同一 symbol 的多空双腿
+     * 不会被逐腿独立平掉；完整逐腿平仓改造较大，作为后续项，此处不引入未经验证的复杂改动。
      */
+    @Transactional(rollbackFor = Exception.class)
     public void closePositionBySymbol(Long userId, String symbol) {
         String sym = symbol == null ? "" : symbol.replace("/", "").trim().toUpperCase();
         if (sym.isBlank()) {
@@ -77,17 +86,14 @@ public class PositionService {
             JsonNode acct = fapi.account(apiKey, apiSecret);
             JsonNode positionsNode = acct != null ? acct.get("positions") : null;
             double amt = 0;
-            String positionSide = null;
             if (positionsNode != null && positionsNode.isArray()) {
                 for (JsonNode p : positionsNode) {
                     String psym = p.get("symbol").asText();
                     if (!sym.equals(psym)) continue;
                     double a = p.get("positionAmt").asDouble();
                     if (a == 0) continue;
-                    // 累加同 symbol 的双向仓位；Hedge 下 positionSide 区分方向
+                    // 按净额累加；Hedge 双向持仓此处只取净额（见方法头注释的已知限制二）
                     amt += a;
-                    positionSide = p.has("positionSide") && !p.get("positionSide").isNull()
-                            ? p.get("positionSide").asText() : null;
                 }
             }
             if (amt == 0) {
@@ -182,6 +188,15 @@ public class PositionService {
         }
     }
 
+    /**
+     * 按持仓ID平仓（校验持仓归属）。
+     *
+     * <p>事务说明：本地 open_positions / trade_history 写入由 {@code @Transactional(rollbackFor = Exception.class)} 包裹。
+     * 已知限制：币安实际下单在事务边界外，远程成交后本地写库失败需对账补偿（不在本次范围）。
+     * 自调用检查：本类中没有任何方法内部调用本方法（均由 Controller 通过 Spring 注入调用），
+     * 因此 AOP 事务代理可正常生效；后续若新增同类内部调用，需改为注入自身代理以避免事务失效。
+     */
+    @Transactional(rollbackFor = Exception.class)
     public void closePosition(Long userId, Long positionId) {
         OpenPosition pos = openPositionMapper.selectById(positionId);
         if (pos == null || !pos.getUserId().equals(userId)) {
