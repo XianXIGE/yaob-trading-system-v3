@@ -4,6 +4,10 @@
 -- 执行方式: mysql -h127.0.0.1 -P3307 -uyaob -p yaob_v3 < migration_v3.13_realtime.sql
 -- -------------------------------------------------------
 
+-- 必须置于文件首行：initdb 的 mysql CLI 默认连接字符集可能是 latin1，
+-- 会把本文件的中文按 latin1 解释并二次编码（出现「åšç©º」类乱码）。
+SET NAMES utf8mb4;
+
 -- 1) 行情K线落库表（回测数据源 + 波动率/ATR 计算原始数据）
 CREATE TABLE IF NOT EXISTS `market_data` (
   `id`        BIGINT       NOT NULL AUTO_INCREMENT,

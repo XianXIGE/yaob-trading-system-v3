@@ -3,6 +3,11 @@
 -- MySQL 8.0 + InnoDB + utf8mb4
 -- =====================================================
 
+-- 必须置于文件首行：MySQL 官方镜像 initdb 用 mysql CLI 执行本文件，
+-- 其默认连接字符集可能是 latin1，会把 UTF-8 的中文按 latin1 解释后二次编码
+-- （表现为「åšç©º」这类乱码）。显式切换连接字符集可彻底避免。
+SET NAMES utf8mb4;
+
 CREATE DATABASE IF NOT EXISTS yaob_v3
   DEFAULT CHARACTER SET utf8mb4
   DEFAULT COLLATE utf8mb4_unicode_ci;
