@@ -96,3 +96,10 @@ PREPARE st FROM @sql_atr; EXECUTE st; DEALLOCATE PREPARE st;
 SET @has_atr_stop_price = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=@db AND table_name='open_positions' AND column_name='atr_stop_price');
 SET @sql_atr_stop_price = IF(@has_atr_stop_price=0, 'ALTER TABLE `open_positions` ADD COLUMN `atr_stop_price` DECIMAL(20,8) NULL COMMENT ''2xATR缓冲后的绝对止损价（更宽，防插针扫损）''', 'SELECT ''atr_stop_price exists''');
 PREPARE st FROM @sql_atr_stop_price; EXECUTE st; DEALLOCATE PREPARE st;
+
+-- 4) users 补齐熔断手动开关字段（v3.13 实体新增，早期 schema 未含此列）
+--    缺列时后端登录后的所有用户查询都会报 Unknown column 'circuit_breaker_override'
+--    幂等：列已存在则跳过。
+SET @has_cb_override = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='users' AND column_name='circuit_breaker_override');
+SET @sql_cb_override = IF(@has_cb_override=0, 'ALTER TABLE `users` ADD COLUMN `circuit_breaker_override` TINYINT(1) NOT NULL DEFAULT 0 COMMENT ''手动强制关闭熔断(1=解除熔断恢复交易)''', 'SELECT ''users.circuit_breaker_override exists''');
+PREPARE st_cb FROM @sql_cb_override; EXECUTE st_cb; DEALLOCATE PREPARE st_cb;

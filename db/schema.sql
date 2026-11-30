@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `open_margin`         DECIMAL(16,2) NOT NULL DEFAULT 5.00 COMMENT '单笔开仓保证金(U)',
   `leverage`            INT          NOT NULL DEFAULT 5 COMMENT '杠杆倍数',
   `exclude_large_cap`   TINYINT(1)   NOT NULL DEFAULT 1 COMMENT '排除大盘币',
+  `circuit_breaker_override` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '手动强制关闭熔断(1=解除熔断恢复交易)',
   `created_at`          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at`          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
