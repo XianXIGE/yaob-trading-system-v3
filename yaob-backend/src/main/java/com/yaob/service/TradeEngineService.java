@@ -526,7 +526,11 @@ public class TradeEngineService {
         }
         if (minVol == Double.MAX_VALUE) minVol = 0;
 
-        int count = 0;
+        // 实际提交检测的币数上限（仅统计通过前置过滤的 USDT 对）。
+        // [v3.14 修复] 原实现用 count++ 在循环首行计数并 break，导致只遍历 tickers 的前 601 项
+        // （HashMap 顺序随机，819 个交易对里约 205 个 USDT 对根本没被检测，含合格币被漏）。
+        // 改为遍历全部 ticker，仅对真正要提交检测的币计数。
+        int submitted = 0;
         // 候选币暂存（并发），按 symbol -> sig 收集
         List<Map<String, Object>> concurrentPool = new java.util.concurrent.CopyOnWriteArrayList<>();
         // 固定线程池并发拉K线/检测，大幅降低扫描耗时（主因：D/E/F/G 逐币串行请求币安K线）
@@ -535,7 +539,6 @@ public class TradeEngineService {
         ExecutorService detectPool = getDetectPool();
         List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
         for (Map.Entry<String, Map<String, Object>> entry : tickers.entrySet()) {
-            if (count++ > 600) break;
             final String sym = entry.getKey();
             final Map<String, Object> tick = entry.getValue();
 
@@ -578,6 +581,11 @@ public class TradeEngineService {
             }
 
             // 提交并行检测任务（每币独立，无共享可变状态）
+            // 上限 800 仅作极端保护（当前全市场 USDT 永续约 770 个），正常不会触发
+            if (submitted++ >= 800) {
+                log.warn("[candidates:{}] 已达单轮检测上限 800，跳过剩余交易对", user.getUsername());
+                break;
+            }
             futures.add(detectPool.submit(() -> {
                 List<Map<String, Object>> localSig = new ArrayList<>();
                 for (String sk : new String[]{"A", "B", "C", "D", "E", "F", "G", "H"}) {

@@ -100,7 +100,8 @@ public class UserService {
         f.put("lookback_hours", 48);
         f.put("fib_long", 0.618);
         f.put("fib_short", 0.382);
-        f.put("tolerance_ratio", 0.1);
+        // 容差单位：区间的百分之几。原 0.1 只剩区间 0.1% 容差，F 永不触发，已改为 5（区间 5%）
+        f.put("tolerance_ratio", 5);
         f.put("vol_min", 3e7);
         f.put("tp_ratio", 120);
         f.put("sl_ratio", -20);

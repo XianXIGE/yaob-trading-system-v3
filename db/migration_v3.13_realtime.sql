@@ -107,3 +107,13 @@ PREPARE st FROM @sql_atr_stop_price; EXECUTE st; DEALLOCATE PREPARE st;
 SET @has_cb_override = (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='users' AND column_name='circuit_breaker_override');
 SET @sql_cb_override = IF(@has_cb_override=0, 'ALTER TABLE `users` ADD COLUMN `circuit_breaker_override` TINYINT(1) NOT NULL DEFAULT 0 COMMENT ''手动强制关闭熔断(1=解除熔断恢复交易)''', 'SELECT ''users.circuit_breaker_override exists''');
 PREPARE st_cb FROM @sql_cb_override; EXECUTE st_cb; DEALLOCATE PREPARE st_cb;
+
+-- 5) 修正 F 策略容差参数（幂等）
+--    tolerance_ratio 语义为「整个区间的百分之几」，代码按 /100 使用。
+--    原默认 0.1 只剩区间 0.1% 容差（区间 10% 时仅 ±0.01%），F 长期不产生信号，改为 5。
+--    仅当现存值 < 1 时更新，避免覆盖用户已手工调整的值。
+UPDATE `strategy_configs`
+   SET `params_json` = JSON_SET(`params_json`, '$.tolerance_ratio', 5)
+ WHERE `strategy` = 'F'
+   AND JSON_EXTRACT(`params_json`, '$.tolerance_ratio') IS NOT NULL
+   AND CAST(JSON_UNQUOTE(JSON_EXTRACT(`params_json`, '$.tolerance_ratio')) AS DECIMAL(10,4)) < 1;

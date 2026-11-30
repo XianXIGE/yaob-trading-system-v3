@@ -337,7 +337,9 @@ public class StrategyDetectorService {
 
             double fl = getParamDouble(p, "fib_long");
             double fs = getParamDouble(p, "fib_short");
-            // 容差: 按区间百分比
+            // 容差: 参数单位是「整个区间的百分之几」，参数 5 => 允许价格落在 fib 位 ±(区间 5%) 内。
+            // [v3.14 修复] 原默认值 0.1 经 /100 后只剩区间 0.1% 的容差（如区间 10% 时仅 ±0.01%），
+            // 价格几乎不可能精准命中，导致 F 策略长期不产生任何信号。
             double tol = getParamDouble(p, "tolerance_ratio") / 100.0 * rng;
 
             // 大盘过滤器: BTC强势时只做多, BTC弱势时只做空 (顺大盘方向)
