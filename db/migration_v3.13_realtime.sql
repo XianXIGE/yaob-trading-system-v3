@@ -117,3 +117,32 @@ UPDATE `strategy_configs`
  WHERE `strategy` = 'F'
    AND JSON_EXTRACT(`params_json`, '$.tolerance_ratio') IS NOT NULL
    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(`params_json`, '$.tolerance_ratio')) AS DECIMAL(10,4)) < 1;
+
+-- -------------------------------------------------------
+-- 6) 修正 A/C/E 三策略的历史越界参数（幂等；仅当值仍为旧脏值时生效，
+--    已人工调整过的值不会被覆盖）
+--    A 止盈 800% → 300%：tp_ratio 口径为保证金收益率(含杠杆)，
+--      5x 做空理论上限 500%，800% 需价格反向 160%，永不达成。
+--    C 回撤 96% → 8%：原值要求自高点腰斩以上才做多，近乎永不触发。
+--    E 止损 -86% → -20%、止盈 1200% → 600%：原止损越界，
+--      运行时曾被静默替换为 -2.5% 执行，导致界面值与执行值不一致。
+-- -------------------------------------------------------
+UPDATE `strategy_configs`
+   SET `tp_ratio` = 300,
+       `params_json` = JSON_SET(`params_json`, '$.tp_ratio', 300)
+ WHERE `strategy` = 'A' AND `tp_ratio` = 800;
+
+UPDATE `strategy_configs`
+   SET `params_json` = JSON_SET(`params_json`, '$.drop_threshold', 8)
+ WHERE `strategy` = 'C'
+   AND CAST(JSON_UNQUOTE(JSON_EXTRACT(`params_json`, '$.drop_threshold')) AS DECIMAL(10,2)) = 96;
+
+UPDATE `strategy_configs`
+   SET `sl_ratio` = -20,
+       `params_json` = JSON_SET(`params_json`, '$.sl_ratio', -20)
+ WHERE `strategy` = 'E' AND `sl_ratio` = -86;
+
+UPDATE `strategy_configs`
+   SET `tp_ratio` = 600,
+       `params_json` = JSON_SET(`params_json`, '$.tp_ratio', 600)
+ WHERE `strategy` = 'E' AND `tp_ratio` = 1200;

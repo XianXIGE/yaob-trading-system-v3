@@ -51,7 +51,9 @@ public class UserService {
         a.put("gain_min", 36);
         a.put("gain_max", 50);
         a.put("vol_min", 1e7);
-        a.put("tp_ratio", 800);
+        // 止盈口径为保证金收益率(含杠杆)，5x 下 300% 对应价格反向 60%，数学可达。
+        // 原值 800% 需价格反向 160%，超出做空上限 500%，永远不可能达成。
+        a.put("tp_ratio", 300);
         a.put("sl_ratio", -20);
         DEFAULT_PARAMS.put("A", a);
 
@@ -66,7 +68,8 @@ public class UserService {
         // C: 做多，从高点回撤>=drop_threshold + 成交额达标
         Map<String, Object> c = new LinkedHashMap<>();
         c.put("lookback_days", 7);
-        c.put("drop_threshold", 96);
+        // 原值 96 表示"自高点回撤 96% 才做多"，近乎永不成立；改为 8%。
+        c.put("drop_threshold", 8);
         c.put("vol_min", 1e8);
         c.put("tp_ratio", 100);
         c.put("sl_ratio", -20);
@@ -91,8 +94,10 @@ public class UserService {
         e.put("volume_mult", 1.5);      // 成交量放大倍数
         e.put("rsi_threshold", 30);     // RSI回升阈值
         e.put("vol_min", 1e7);
-        e.put("tp_ratio", 1200);
-        e.put("sl_ratio", -86);
+        // 原 1200%/-86% 均超出合理区间：-86% 曾被执行层静默改成 -2.5% 下单。
+        // 现统一为 600% / -20%：5x 下止损对应价格反向 4%，仍需强趋势才止盈。
+        e.put("tp_ratio", 600);
+        e.put("sl_ratio", -20);
         DEFAULT_PARAMS.put("E", e);
 
         // F: 斐波那契双向
