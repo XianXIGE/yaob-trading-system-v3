@@ -23,3 +23,13 @@ export function deleteStrategy(strategy: string) {
 export function getStrategyStats() {
   return request.get('/strategy_stats')
 }
+
+/** 参数元数据（min/max/step/unit/label），与后端 StrategyParamSchema 同源 */
+export function getParamSchema() {
+  return request.get('/param_schema')
+}
+
+/** 参数体检：对库里现有参数跑一遍校验，只读不改 */
+export function paramCheck() {
+  return request.get('/param_check')
+}

@@ -5,7 +5,10 @@
         <h3>策略配置</h3>
         <span class="page-desc">配置各策略参数和开关状态</span>
       </div>
-      <el-button type="primary" size="small" @click="showAddDialog = true">+ 新增策略</el-button>
+      <div style="display: flex; gap: 8px;">
+        <el-button size="small" @click="handleParamCheck" :loading="checking">参数体检</el-button>
+        <el-button type="primary" size="small" @click="showAddDialog = true">+ 新增策略</el-button>
+      </div>
     </div>
 
     <div class="strategy-list">
@@ -28,7 +31,7 @@
           <el-table-column label="值" width="200">
             <template #default="{ row }">
               <div style="display: flex; align-items: center; gap: 4px;">
-                <el-input-number v-model="paramsData[item.key][row.field]" size="small" :step="row.step || 0.01" :min="row.min !== undefined ? row.min : -Infinity" controls-position="right" style="width: 150px;" />
+                <el-input-number v-model="paramsData[item.key][row.field]" size="small" :step="row.step || 0.01" :min="row.min !== undefined ? row.min : -Infinity" :max="row.max !== undefined ? row.max : Infinity" :precision="row.integer ? 0 : undefined" controls-position="right" style="width: 150px;" />
                 <span v-if="row.unit" style="color: #999; font-size: 12px; white-space: nowrap;">{{ row.unit }}</span>
               </div>
             </template>
@@ -71,13 +74,39 @@
         <el-button type="primary" :loading="adding" @click="handleAdd">添加</el-button>
       </template>
     </el-dialog>
+    <!-- 参数体检结果 -->
+    <el-dialog v-model="showCheckDialog" title="参数体检" width="640px">
+      <div v-if="checkResult">
+        <el-alert
+          v-if="checkResult.errorCount === 0 && checkResult.warningCount === 0"
+          type="success" :closable="false"
+          title="全部参数通过检查，未发现越界或不可达的配置" />
+        <template v-else>
+          <p class="check-summary">
+            按当前杠杆 {{ checkResult.leverage }}x 检查：发现
+            <b class="check-err">{{ checkResult.errorCount }}</b> 项错误、
+            <b class="check-warn">{{ checkResult.warningCount }}</b> 项提醒。
+            错误项会导致策略永不触发，或保存时被拒绝，建议尽快修正。
+          </p>
+          <div v-for="(item, sk) in checkResult.items" :key="sk" class="check-item">
+            <div class="check-item-title">策略 {{ sk }}</div>
+            <div v-for="(e, i) in item.errors" :key="'e' + i" class="check-line check-err">✕ {{ e }}</div>
+            <div v-for="(w, i) in item.warnings" :key="'w' + i" class="check-line check-warn">! {{ w }}</div>
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="showCheckDialog = false">关闭</el-button>
+        <el-button type="primary" @click="fetchParams(); showCheckDialog = false">刷新参数</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getStrategyParams, saveStrategyParams, toggleStrategy, addStrategy, deleteStrategy } from '@/api/strategy'
+import { getStrategyParams, saveStrategyParams, toggleStrategy, addStrategy, deleteStrategy, paramCheck } from '@/api/strategy'
 import { getDashboard } from '@/api/dashboard'
 import { useAuthStore } from '@/stores/auth'
 
@@ -88,6 +117,9 @@ const togglingMap = reactive<Record<string, boolean>>({})
 const savingMap = reactive<Record<string, boolean>>({})
 const showAddDialog = ref(false)
 const adding = ref(false)
+const showCheckDialog = ref(false)
+const checking = ref(false)
+const checkResult = ref<any>(null)
 const addForm = reactive({ strategy: '', type: 'short', description: '', paramRows: [{ key: 'tp_ratio', value: 0 }, { key: 'sl_ratio', value: 0 }] })
 
 function addParamRow() {
@@ -144,80 +176,78 @@ const strategyItems = computed(() => {
   }).sort((a, b) => a.key.localeCompare(b.key))
 })
 
-const paramDefs: Record<string, { label: string; field: string; step?: number; min?: number; unit?: string }[]> = {
+// 参数元数据，与后端 StrategyParamSchema 保持同一套区间（改一处必须同步另一处）。
+// 注意 max 必须显式给出：缺失时 el-input-number 的实际上限是 Infinity，
+// 这正是 sl_ratio=-86 能一路存进数据库的原因。
+type ParamMeta = { label: string; field: string; step?: number; min?: number; max?: number; unit?: string; integer?: boolean }
+
+const TP_ANY = { label: '止盈比例(保证金)', field: 'tp_ratio', step: 10, min: 0.1, max: 2000, unit: '%' }
+const TP_SHORT = { label: '止盈比例(做空上限)', field: 'tp_ratio', step: 10, min: 0.1, max: 500, unit: '%' }
+const SL = { label: '止损比例', field: 'sl_ratio', step: 1, min: -60, max: -0.1, unit: '%' }
+const VOL = { label: '最低成交额', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' }
+
+const paramDefs: Record<string, ParamMeta[]> = {
   a: [
-    { label: '回看天数', field: 'lookback_days', step: 1, min: 1, unit: '天' },
-    { label: '涨幅下限', field: 'gain_min', step: 0.01, unit: '%' },
-    { label: '涨幅上限', field: 'gain_max', step: 0.01, unit: '%' },
-    { label: '最低成交额', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '回看天数', field: 'lookback_days', step: 1, min: 1, max: 90, unit: '天', integer: true },
+    { label: '涨幅下限', field: 'gain_min', step: 0.01, min: 5, max: 200, unit: '%' },
+    { label: '涨幅上限', field: 'gain_max', step: 0.01, min: 6, max: 500, unit: '%' },
+    VOL, TP_SHORT, SL,
   ],
   b: [
-    { label: '涨幅阈值', field: 'gain_threshold', step: 0.01, unit: '%' },
-    { label: '最低成交额', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '涨幅阈值', field: 'gain_threshold', step: 0.01, min: 5, max: 500, unit: '%' },
+    VOL, TP_SHORT, SL,
   ],
   c: [
-    { label: '回看天数', field: 'lookback_days', step: 1, min: 1, unit: '天' },
-    { label: '回撤阈值', field: 'drop_threshold', step: 0.01, unit: '%' },
-    { label: '最低成交额', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '回看天数', field: 'lookback_days', step: 1, min: 1, max: 30, unit: '天', integer: true },
+    { label: '回撤阈值', field: 'drop_threshold', step: 0.01, min: 1, max: 100, unit: '%' },
+    VOL, TP_ANY, SL,
   ],
   d: [
-    { label: '窗口', field: 'window_minutes', step: 1, min: 1, unit: '分钟' },
-    { label: '涨幅阈值', field: 'gain_threshold', step: 0.01, unit: '%' },
-    { label: '最低成交额', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '观察窗口', field: 'window_minutes', step: 1, min: 1, max: 240, unit: '分钟', integer: true },
+    { label: '涨幅阈值', field: 'gain_threshold', step: 0.01, min: 0.5, max: 50, unit: '%' },
+    VOL, TP_SHORT, SL,
   ],
   e: [
-    { label: '30天涨幅下限', field: 'gain_30d_min', step: 1, min: 0, unit: '%' },
-    { label: 'EMA周期', field: 'ema_period', step: 1, min: 1, unit: '根' },
-    { label: '回调下限', field: 'pullback_min', step: 1, min: 0, unit: '%' },
-    { label: '回调上限', field: 'pullback_max', step: 1, min: 0, unit: '%' },
-    { label: '斐波那契入场位', field: 'fib_entry', step: 0.001 },
-    { label: '成交量放大倍数', field: 'volume_mult', step: 0.1, min: 1 },
-    { label: 'RSI回升阈值', field: 'rsi_threshold', step: 1, min: 0, unit: '' },
-    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '30天涨幅下限', field: 'gain_30d_min', step: 1, min: 10, max: 2000, unit: '%' },
+    { label: 'EMA周期', field: 'ema_period', step: 1, min: 5, max: 200, unit: '根', integer: true },
+    { label: '回调下限', field: 'pullback_min', step: 1, min: 1, max: 90, unit: '%' },
+    { label: '回调上限', field: 'pullback_max', step: 1, min: 2, max: 95, unit: '%' },
+    { label: '斐波那契入场位', field: 'fib_entry', step: 0.001, min: 0.2, max: 0.9 },
+    { label: '成交量放大倍数', field: 'volume_mult', step: 0.1, min: 0.5, max: 10, unit: '倍' },
+    { label: 'RSI回升阈值', field: 'rsi_threshold', step: 1, min: 10, max: 70 },
+    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' },
+    TP_ANY, SL,
   ],
   f: [
-    { label: '回看小时', field: 'lookback_hours', step: 1, min: 1, unit: '小时' },
-    { label: '斐波那契做多', field: 'fib_long', step: 0.001 },
-    { label: '斐波那契做空', field: 'fib_short', step: 0.001 },
-    { label: '触及容差', field: 'tolerance_ratio', step: 0.1, min: 0, unit: '%' },
-    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 1, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '回看小时', field: 'lookback_hours', step: 1, min: 1, max: 720, unit: '小时', integer: true },
+    { label: '斐波那契做多', field: 'fib_long', step: 0.001, min: 0.3, max: 0.9 },
+    { label: '斐波那契做空', field: 'fib_short', step: 0.001, min: 0.1, max: 0.7 },
+    { label: '触及容差', field: 'tolerance_ratio', step: 0.1, min: 0.5, max: 20, unit: '%' },
+    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' },
+    TP_ANY, SL,
   ],
   g: [
-    { label: '短EMA周期', field: 'ema_short', step: 1, min: 1, unit: '根' },
-    { label: '长EMA周期', field: 'ema_long', step: 1, min: 1, unit: '根' },
-    { label: '顺势最低量比', field: 'vol_ratio_min', step: 0.1, min: 1, unit: '倍' },
-    { label: '超跌RSI阈值', field: 'rsi_oversold', step: 1, min: 0, max: 100, unit: '' },
-    { label: '上影/实体比', field: 'wick_body_ratio', step: 0.1, min: 0, unit: '倍' },
-    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '价格涨幅(止盈)', field: 'tp_ratio', step: 1, min: 0, unit: '%' },
-    { label: '价格跌幅(止损)', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '短EMA周期', field: 'ema_short', step: 1, min: 3, max: 100, unit: '根', integer: true },
+    { label: '长EMA周期', field: 'ema_long', step: 1, min: 10, max: 300, unit: '根', integer: true },
+    { label: '顺势最低量比', field: 'vol_ratio_min', step: 0.1, min: 0.5, max: 10, unit: '倍' },
+    { label: '超跌RSI阈值', field: 'rsi_oversold', step: 1, min: 5, max: 50 },
+    { label: '上影/实体比', field: 'wick_body_ratio', step: 0.1, min: 0.5, max: 10, unit: '倍' },
+    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' },
+    TP_ANY, SL,
   ],
   h: [
-    { label: '4h分水岭EMA', field: 'ema_short', step: 1, min: 1, unit: '根' },
-    { label: '4h趋势EMA', field: 'ema_long', step: 1, min: 1, unit: '根' },
-    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-    { label: '止盈比例', field: 'tp_ratio', step: 1, min: 0, unit: '%' },
-    { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+    { label: '4h分水岭EMA', field: 'ema_short', step: 1, min: 3, max: 100, unit: '根', integer: true },
+    { label: '4h趋势EMA', field: 'ema_long', step: 1, min: 10, max: 300, unit: '根', integer: true },
+    { label: '24h成交额下限', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' },
+    TP_ANY, SL,
   ],
 }
 
 // 通用参数模板（新增策略默认显示这些参数）
-const defaultParamDefs = [
-  { label: '最低成交额', field: 'vol_min', step: 1000000, min: 0, unit: 'USDT' },
-  { label: '止盈比例', field: 'tp_ratio', step: 10, min: 0, unit: '%' },
-  { label: '止损比例', field: 'sl_ratio', step: 1, unit: '%' },
+const defaultParamDefs: ParamMeta[] = [
+  { label: '最低成交额', field: 'vol_min', step: 1000000, min: 1000000, max: 500000000, unit: 'USDT' },
+  { label: '止盈比例(保证金)', field: 'tp_ratio', step: 10, min: 0.1, max: 2000, unit: '%' },
+  { label: '止损比例', field: 'sl_ratio', step: 1, min: -60, max: -0.1, unit: '%' },
 ]
 
 function getParamList(key: string) {
@@ -249,13 +279,73 @@ async function handleToggle(key: string) {
   }
 }
 
+/**
+ * 本地参数校验，规则与后端 StrategyParamSchema 保持一致。
+ * 前端先挡一遍是为了让用户立刻知道错在哪；后端仍会再校验（接口可被直接调用绕过前端）。
+ */
+function validateParams(key: string): string[] {
+  const errs: string[] = []
+  const p = paramsData.value[key] || {}
+  for (const d of getParamList(key)) {
+    const v = p[d.field]
+    if (v === undefined || v === null || v === '') continue
+    const n = Number(v)
+    if (!Number.isFinite(n)) { errs.push(`${d.label} 必须是数字`); continue }
+    if (d.integer && Math.abs(n - Math.round(n)) > 1e-9) errs.push(`${d.label} 必须是整数`)
+    if (d.min !== undefined && n < d.min) errs.push(`${d.label} 不能小于 ${d.min}${d.unit || ''}`)
+    if (d.max !== undefined && n > d.max) errs.push(`${d.label} 不能大于 ${d.max}${d.unit || ''}`)
+  }
+
+  const k = key.toLowerCase()
+  // 交叉校验：单个值合法但组合起来不成立
+  if (k === 'a' && Number(p.gain_min) >= Number(p.gain_max)) {
+    errs.push('涨幅下限必须小于涨幅上限，否则条件永远不成立')
+  }
+  if (k === 'e' && Number(p.pullback_min) >= Number(p.pullback_max)) {
+    errs.push('回调下限必须小于回调上限，否则永远不触发')
+  }
+  if ((k === 'g' || k === 'h') && Number(p.ema_short) >= Number(p.ema_long)) {
+    errs.push('短EMA周期必须小于长EMA周期')
+  }
+  if (k === 'c' && Number(p.drop_threshold) > 50) {
+    errs.push('回撤阈值超过 50% 需价格腰斩才会触发，建议 3~15%')
+  }
+
+  // 盈亏比：小于 1 意味着需要高胜率才能不亏
+  const tp = Number(p.tp_ratio)
+  const sl = Number(p.sl_ratio)
+  if (Number.isFinite(tp) && Number.isFinite(sl) && sl !== 0 && Math.abs(tp / sl) < 1) {
+    const rr = Math.abs(tp / sl)
+    errs.push(`盈亏比 ${rr.toFixed(2)} < 1，需胜率高于 ${(100 / (1 + rr)).toFixed(0)}% 才能不亏本`)
+  }
+  return errs
+}
+
+async function handleParamCheck() {
+  checking.value = true
+  try {
+    const res: any = await paramCheck()
+    checkResult.value = res?.data || res
+    showCheckDialog.value = true
+  } catch {
+    /* handled */
+  } finally {
+    checking.value = false
+  }
+}
+
 async function handleSave(key: string) {
+  const errs = validateParams(key)
+  if (errs.length) {
+    ElMessage.error(errs.length === 1 ? errs[0] : `${errs[0]}（另有 ${errs.length - 1} 项问题）`)
+    return
+  }
   savingMap[key] = true
   try {
     await saveStrategyParams({ [key]: paramsData.value[key] })
     ElMessage.success(`策略 ${key.toUpperCase()} 参数已保存`)
   } catch {
-    /* handled */
+    /* 错误提示由 request 拦截器统一处理；后端校验失败会把具体原因放在 msg 里弹出 */
   } finally {
     savingMap[key] = false
   }
@@ -364,6 +454,43 @@ onMounted(() => {
   color: var(--text-secondary);
   margin-bottom: 12px;
   line-height: 1.5;
+}
+
+.check-summary {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.7;
+  margin-bottom: 12px;
+}
+
+.check-item {
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--border-color, #ebeef5);
+}
+
+.check-item:last-child {
+  border-bottom: none;
+}
+
+.check-item-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.check-line {
+  font-size: 12px;
+  line-height: 1.7;
+  padding-left: 8px;
+}
+
+.check-err {
+  color: #f56c6c;
+}
+
+.check-warn {
+  color: #e6a23c;
 }
 
 .param-row {

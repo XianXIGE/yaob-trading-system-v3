@@ -1188,6 +1188,8 @@ public class TradeEngineService {
         double accountTotal = rt.accountTotalAssets != null ? rt.accountTotalAssets.doubleValue() : 0;
 
         List<String> opened = new ArrayList<>();
+        // [v3.14 参数防呆] 记录本轮已告警过的非法参数策略，避免同一策略的多个候选重复刷日志
+        Set<String> invalidParamStrategies = new HashSet<>();
         int maxOpen = Math.min(5, Math.min(pool.size(), maxTotalPositions - currentPositions)); // [扩量] 每轮开仓5 更激进
         if (currentPositions >= maxTotalPositions) {
             log.info("[auto-trade:{}] 已达最大持仓数{}, 跳过开仓", user.getUsername(), maxTotalPositions);
@@ -1215,6 +1217,30 @@ public class TradeEngineService {
             }
 
             if (held.contains(sym0)) continue;
+
+            // [v3.14 参数防呆] 止盈止损参数非法时，跳过该策略本轮全部开仓，绝不静默替换。
+            // 旧逻辑是在「已下单之后」把 sl=-86 悄悄改成 -2.5 写入 open_positions，造成两个后果：
+            //   ① 界面显示的止损(-86%) ≠ 实际执行的止损(-2.5%)，用户按前者评估风险，按后者被平仓；
+            //   ② 该值还参与下方「单笔风险上限」计算（thisRisk = margin × |sl|），参数一错风控判断同样失真。
+            // 现在把校验前移到下单之前：宁可不开仓，也不能用一套用户没同意过的参数开仓。
+            String candSk = cand.get("strategy") == null
+                    ? "" : cand.get("strategy").toString().toUpperCase();
+            Map<String, Object> candParams = params.get(candSk);
+            if (candParams != null) {
+                double cTp = getParamDouble(candParams, "tp_ratio");
+                double cSl = getParamDouble(candParams, "sl_ratio");
+                boolean slBad = !(cSl < 0 && cSl >= -60.0);
+                boolean tpBad = !(cTp > 0);
+                if (slBad || tpBad) {
+                    cand.put("unopen_reason", String.format("参数非法(tp=%s, sl=%s)", fmt(cTp), fmt(cSl)));
+                    if (invalidParamStrategies.add(candSk)) {
+                        log.error("[auto-trade:{}] 策略{} 止盈止损参数非法(tp={}, sl={})，"
+                                        + "已跳过该策略本轮全部开仓。请到「策略配置」页修正（止损须在 -60% ~ -0.1% 之间）。",
+                                user.getUsername(), candSk, cTp, cSl);
+                    }
+                    continue;
+                }
+            }
 
             // [止损冷却] 该币止损平仓后处于冷却期内, 跳过开仓(避免同一币反复止损)[H2] 按用户隔离
             Long end = slCooldownEnds.get(slKey(userId, sym0));
@@ -1308,18 +1334,15 @@ public class TradeEngineService {
                 double tpRatio = sp != null ? getParamDouble(sp, "tp_ratio") : 0;
                 double slRatio = sp != null ? getParamDouble(sp, "sl_ratio") : 0;
 
-                // [v3.5 风控兜底] 止损/止盈配置无效时强制写默认，避免“裸奔”：
-                // 归因显示 sl 缺失/配错会使 autoClose 的 sl<0 分支永不触发，只能熬到 48h 超时强平，单边行情一次回吐全部。
-                // 规则：止损须为负数且不深于 -60%；止盈须为正数。无效则退默认(-2.5% / +8%)。
-                if (!(slRatio < 0 && slRatio >= -60.0)) {
-                    log.warn("[auto-trade:{}] {} 策略{}止损比例无效(={})，强制兜底为 -2.5%",
-                            user.getUsername(), sym0, sk, slRatio);
-                    slRatio = -2.5;
-                }
-                if (!(tpRatio > 0)) {
-                    log.warn("[auto-trade:{}] {} 策略{}止盈比例无效(={})，强制兜底为 8%",
-                            user.getUsername(), sym0, sk, tpRatio);
-                    tpRatio = 8.0;
+                // [v3.14 参数防呆] 原先此处会在参数非法时"强制兜底"成 -2.5 / +8 再写库，造成两个问题：
+                //   ① 界面显示的止损(-86%) 与 实际执行的止损(-2.5%) 不是同一个数；
+                //   ② 兜底值 -2.5% 对趋势回踩类策略过窄（5x 杠杆下价格反向 0.5% 即止损），开出来就是送。
+                // 现在非法参数已在开仓前（见 invalidParamStrategies）拦下并跳过，此处只保留一致性断言：
+                // 若仍走到这里，说明参数在校验之后被并发修改，按用户原值记录，绝不再替换。
+                if (!(slRatio < 0 && slRatio >= -60.0) || !(tpRatio > 0)) {
+                    log.error("[auto-trade:{}] {} 策略{} 参数在校验后被修改(tp={}, sl={})，"
+                                    + "按原值记录不做替换，请核查策略配置是否有并发改动",
+                            user.getUsername(), sym0, sk, tpRatio, slRatio);
                 }
 
                 OpenPosition op = new OpenPosition();

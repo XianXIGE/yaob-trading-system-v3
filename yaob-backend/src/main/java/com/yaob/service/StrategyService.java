@@ -2,8 +2,12 @@ package com.yaob.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.yaob.common.BusinessException;
+import com.yaob.common.ResultCode;
 import com.yaob.entity.StrategyConfig;
+import com.yaob.entity.User;
 import com.yaob.mapper.StrategyConfigMapper;
+import com.yaob.mapper.UserMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -19,6 +23,8 @@ public class StrategyService {
     private StrategyConfigMapper strategyConfigMapper;
     @Autowired
     private ObjectMapper objectMapper;
+    @Autowired
+    private UserMapper userMapper;
 
     // 策略类型描述
     public static final Map<String, String> STRATEGY_TYPES = new LinkedHashMap<>();
@@ -72,7 +78,38 @@ public class StrategyService {
         return result;
     }
 
+    /**
+     * 保存策略参数。
+     *
+     * <p>[v3.14 参数防呆] 保存前做强制校验：任一策略参数非法则<b>整体拒绝</b>，
+     * 避免「部分策略保存成功、部分失败」造成前后端状态不一致。
+     * 校验规则集中在 {@link StrategyParamSchema}，与前端 paramDefs 保持同一套区间。</p>
+     *
+     * <p>修复前此处无任何校验，sl_ratio=-86 这类值会被原样写库，
+     * 到运行时才被 TradeEngineService 静默改成 -2.5，造成界面与执行不一致。</p>
+     */
     public void saveStrategyParams(Long userId, Map<String, Map<String, Object>> params) {
+        int leverage = resolveLeverage(userId);
+
+        List<String> allErrors = new ArrayList<>();
+        List<String> allWarns = new ArrayList<>();
+        for (String sk : params.keySet()) {
+            StrategyParamSchema.CheckResult r =
+                    StrategyParamSchema.validate(sk, params.get(sk), leverage);
+            allErrors.addAll(r.errors());
+            allWarns.addAll(r.warnings());
+        }
+        if (!allErrors.isEmpty()) {
+            log.warn("[strategy-param] 用户{} 保存被拒绝，共 {} 项问题: {}",
+                    userId, allErrors.size(), String.join(" | ", allErrors));
+            throw new BusinessException(ResultCode.PARAM_ERROR.getCode(),
+                    "参数校验未通过：" + String.join("；", allErrors));
+        }
+        if (!allWarns.isEmpty()) {
+            // 提醒项不阻断保存，但要留痕，便于后续「参数体检」汇总展示
+            log.info("[strategy-param] 用户{} 保存存在提醒项: {}", userId, String.join(" | ", allWarns));
+        }
+
         for (String sk : params.keySet()) {
             StrategyConfig config = strategyConfigMapper.findByUserIdAndStrategy(userId, sk.toUpperCase());
             if (config == null) continue;
@@ -88,6 +125,81 @@ public class StrategyService {
             if (sl instanceof Number) config.setSlRatio(BigDecimal.valueOf(((Number) sl).doubleValue()));
             strategyConfigMapper.updateById(config);
         }
+    }
+
+    /**
+     * 读取用户杠杆，用于做空止盈可达性判定。取不到时按默认 5x 处理。
+     */
+    private int resolveLeverage(Long userId) {
+        try {
+            User u = userMapper.selectById(userId);
+            if (u != null && u.getLeverage() != null && u.getLeverage() > 0) {
+                return u.getLeverage();
+            }
+        } catch (Exception e) {
+            log.warn("读取用户{}杠杆失败，按默认 5x 校验: {}", userId, e.getMessage());
+        }
+        return 5;
+    }
+
+    /**
+     * 对当前库中已有的参数做一次体检（不修改任何数据）。
+     *
+     * <p>用途：把历史脏数据（如 E 的 sl=-86、C 的 drop=96、A 的 tp=800）全部暴露出来，
+     * 前端「参数体检」按钮调用。返回结构：策略 -> {errors, warnings}。</p>
+     */
+    public Map<String, Object> checkAllParams(Long userId) {
+        int leverage = resolveLeverage(userId);
+        Map<String, Map<String, Object>> all = getStrategyParams(userId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        int totalErr = 0;
+        int totalWarn = 0;
+        for (Map.Entry<String, Map<String, Object>> entry : all.entrySet()) {
+            String sk = entry.getKey().toUpperCase();
+            StrategyParamSchema.CheckResult r =
+                    StrategyParamSchema.validate(sk, entry.getValue(), leverage);
+            if (r.ok() && r.warnings().isEmpty()) {
+                continue;
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("strategy", sk);
+            item.put("errors", r.errors());
+            item.put("warnings", r.warnings());
+            result.put(sk, item);
+            totalErr += r.errors().size();
+            totalWarn += r.warnings().size();
+        }
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("leverage", leverage);
+        summary.put("errorCount", totalErr);
+        summary.put("warningCount", totalWarn);
+        summary.put("items", result);
+        return summary;
+    }
+
+    /**
+     * 返回参数元数据，供前端渲染输入控件（min/max/step/unit/label）。
+     * 与后端校验共用 {@link StrategyParamSchema}，保证前后端规则不漂移。
+     */
+    public Map<String, Map<String, Object>> getParamSchema() {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        for (String sk : new String[]{"A", "B", "C", "D", "E", "F", "G", "H"}) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            for (StrategyParamSchema.ParamDef d : StrategyParamSchema.fieldsOf(sk).values()) {
+                Map<String, Object> f = new LinkedHashMap<>();
+                f.put("key", d.key());
+                f.put("label", d.label());
+                f.put("unit", d.unit());
+                f.put("min", d.min());
+                f.put("max", d.max());
+                f.put("step", d.step());
+                f.put("integer", d.integer());
+                f.put("hint", d.hint());
+                fields.put(d.key(), f);
+            }
+            out.put(sk.toLowerCase(), fields);
+        }
+        return out;
     }
 
     public void toggleStrategy(Long userId, String strategy) {
@@ -124,6 +236,15 @@ public class StrategyService {
         if (existing != null) throw new RuntimeException("策略 " + sk + " 已存在");
         Map<String, Object> params = (initialParams == null || initialParams.isEmpty())
                 ? new LinkedHashMap<>() : new LinkedHashMap<>(initialParams);
+        // [v3.14 参数防呆] 新增策略的初始参数同样要过校验，否则可以绕过保存接口写入非法值
+        if (!params.isEmpty()) {
+            StrategyParamSchema.CheckResult r =
+                    StrategyParamSchema.validate(sk, params, resolveLeverage(userId));
+            if (!r.ok()) {
+                throw new BusinessException(ResultCode.PARAM_ERROR.getCode(),
+                        "参数校验未通过：" + String.join("；", r.errors()));
+            }
+        }
         Object tp = params.get("tp_ratio");
         Object sl = params.get("sl_ratio");
         StrategyConfig config = new StrategyConfig();

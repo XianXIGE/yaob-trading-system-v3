@@ -30,6 +30,26 @@ public class StrategyController {
         return Result.success(params);
     }
 
+    /**
+     * 参数元数据（min/max/step/unit/label/hint）。
+     * 前端据此渲染输入控件，避免 min 取不到值导致实际为 -Infinity、任何数都能填。
+     */
+    @GetMapping("/param_schema")
+    public Result<Map<String, Map<String, Object>>> paramSchema() {
+        return Result.success(strategyService.getParamSchema());
+    }
+
+    /**
+     * 参数体检：对库里现有参数跑一遍校验，只读不改。
+     * 把历史脏数据（E 的 sl=-86、C 的 drop=96、A 的 tp=800 等）一次性暴露给用户。
+     */
+    @GetMapping("/param_check")
+    public Result<Map<String, Object>> paramCheck(HttpSession session) {
+        User user = userService.getCurrentUser(session);
+        if (user == null) throw new BusinessException(401, "未登录");
+        return Result.success(strategyService.checkAllParams(user.getId()));
+    }
+
     @PostMapping("/save_strategy_params")
     public Result<Void> saveStrategyParams(@RequestBody Map<String, Object> body, HttpSession session) {
         User user = userService.getCurrentUser(session);
