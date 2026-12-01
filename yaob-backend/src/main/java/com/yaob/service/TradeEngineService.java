@@ -57,8 +57,28 @@ public class TradeEngineService {
     @org.springframework.beans.factory.annotation.Value("${trade.scan.parallel:}")
     private String maxUserScanParallel = "";
 
+    /**
+     * [v3.15 组合层敞口上限] 全部持仓保证金占总资产的比例上限，默认 50%。
+     *
+     * <p>背景：原有检查是「逐笔扣减可用余额」，只能保证不超余额，无法约束占用比例。
+     * 当多个策略同时触发（A/E/F 各自独立判断），账户可能在极短时间内被吃满，
+     * 遇到反向插针没有任何缓冲，且熔断来不及生效。
+     * 这里加一层"总预算"，策略之间共用同一份额度。</p>
+     *
+     * <p>可用 {@code trade.risk.max-margin-ratio} 覆盖（0.1~1.0），非法值回落默认。</p>
+     */
+    @org.springframework.beans.factory.annotation.Value("${trade.risk.max-margin-ratio:0.5}")
+    private double maxTotalMarginRatio = 0.5;
+
     // 运行时状态: userId -> runtime
     private final Map<Long, RuntimeState> runtimeMap = new ConcurrentHashMap<>();
+
+    /**
+     * [凭据可观测性] 解密失败告警节流：同一用户 10 分钟内只记一次 ERROR。
+     * 扫描是分钟级循环，若不节流会把日志刷满，反而淹没其他错误。
+     */
+    private final Map<String, Long> credentialWarnAt = new ConcurrentHashMap<>();
+    private static final long CREDENTIAL_WARN_INTERVAL_MS = 10 * 60 * 1000L;
 
     /** 止损冷却: "userId:symbol" -> 冷却截止时间戳(epoch ms)。止损平仓后短期内禁止再次开仓, 避免同一币反复止损(PROM坏洞)。
      *  [H2修复] key 必须带 userId：原先只用 symbol，A 用户止损会把 B 用户同一币也锁死(跨用户污染)。 */
@@ -164,16 +184,75 @@ public class TradeEngineService {
     private static final double DRAWDOWN_CIRCUIT_BREAKER_RATIO = 0.20; // 20%
 
     /** 解密并返回指定用户的币安 API 密钥对（无密钥返回 null 表示模拟模式） */
+    /**
+     * 取出并解密用户的币安凭据。
+     *
+     * [可观测性] 三种失败必须可区分，且都留痕：
+     *   1) 未配置（Key/Secret 为空）  —— 正常状态，静默返回 null；
+     *   2) 解密后为空                —— ERROR（数据异常），需重新保存凭据；
+     *   3) 解密抛异常                —— ERROR（通常是 YAOB_ENCRYPTION_KEY 变更）。
+     * 原实现把 2/3 一并 catch 后静默返回 null，导致外部只能看到
+     * “hasApiKey=true 但资产恒为 0”，无法判断是密钥坏了还是账户没钱。
+     */
     private String[] apiKeysOf(User user) {
-        if (user == null || user.getBinanceApiKey() == null || user.getBinanceApiKey().isBlank()) return null;
+        if (user == null) return null;
+        String encKey = user.getBinanceApiKey();
+        String encSecret = user.getBinanceApiSecret();
+        if (encKey == null || encKey.isBlank() || encSecret == null || encSecret.isBlank()) {
+            return null; // 未配置，属正常状态
+        }
         try {
-            String apiKey = cryptoUtil.decrypt(user.getBinanceApiKey());
-            String apiSecret = cryptoUtil.decrypt(user.getBinanceApiSecret());
-            if (apiKey == null || apiKey.isBlank() || apiSecret == null || apiSecret.isBlank()) return null;
+            String apiKey = cryptoUtil.decrypt(encKey);
+            String apiSecret = cryptoUtil.decrypt(encSecret);
+            if (apiKey == null || apiKey.isBlank() || apiSecret == null || apiSecret.isBlank()) {
+                warnCredential(user.getUsername(), "解密结果为空，请在后台重新保存 API Key/Secret");
+                return null;
+            }
             return new String[]{apiKey, apiSecret};
         } catch (Exception e) {
+            warnCredential(user.getUsername(), "解密失败(" + e.getClass().getSimpleName()
+                    + ")，通常因 YAOB_ENCRYPTION_KEY 与加密时不一致，请在后台重新保存 API Key/Secret");
             return null;
         }
+    }
+
+    /** 凭据异常告警（节流，不含任何密文/明文内容） */
+    private void warnCredential(String username, String reason) {
+        String k = "cred:" + username;
+        long now = System.currentTimeMillis();
+        Long last = credentialWarnAt.get(k);
+        if (last != null && now - last < CREDENTIAL_WARN_INTERVAL_MS) return;
+        credentialWarnAt.put(k, now);
+        log.error("[credential:{}] 币安凭据不可用 —— {}。该用户将无法读取账户与下单，"
+                + "但行情扫描与信号计算仍正常。", username, reason);
+    }
+
+    /**
+     * 单笔持仓占用的保证金 = 数量 × 开仓价 / 杠杆。
+     * 任一项缺失时返回 0：宁少算不少拦，实际约束仍由 avail 逐笔扣减兜底。
+     */
+    private double marginOf(OpenPosition op) {
+        try {
+            double qty = op.getQty() != null ? op.getQty().doubleValue() : 0;
+            double entry = op.getEntryPrice() != null ? op.getEntryPrice().doubleValue() : 0;
+            int lev = op.getLeverage() != null && op.getLeverage() > 0 ? op.getLeverage() : 1;
+            if (qty <= 0 || entry <= 0) return 0;
+            return qty * entry / lev;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 组合层保证金预算上限。账户总资产读取失败（<=0）时返回 0 表示"不启用该约束"，
+     * 避免因读不到资产把开仓全部禁掉（此时 avail 逐笔扣减仍在工作）。
+     * 配置值非法（<=0 或 >1）时回落 50%，不允许配置错误放大风险。
+     */
+    private double resolveMarginCap(double accountTotal) {
+        if (accountTotal <= 0) return 0;
+        double ratio = maxTotalMarginRatio;
+        if (!(ratio > 0 && ratio <= 1.0)) ratio = 0.5;
+        return accountTotal * ratio;
     }
 
     // ============ [v3.14 P1-假突破过滤] 近期高频止损币记忆 ============
@@ -1187,6 +1266,19 @@ public class TradeEngineService {
         // [v3.7.1 H策略专属] 账户总资产(币安 totalMarginBalance)用于 H 保证金计算
         double accountTotal = rt.accountTotalAssets != null ? rt.accountTotalAssets.doubleValue() : 0;
 
+        // [v3.15 组合层敞口] 以「当前已占用保证金」为预算起点，所有策略共用同一份额度。
+        // 统计失败时按 0 处理：宁可少拦（此时 avail 的逐笔扣减仍然有效），也不要因统计异常导致完全不开仓。
+        double usedMargin = 0;
+        try {
+            for (OpenPosition op0 : openPositionMapper.findOpenByUserId(userId)) {
+                usedMargin += marginOf(op0);
+            }
+        } catch (Exception e) {
+            log.warn("[auto-trade:{}] 统计已用保证金失败, 按 0 处理: {}", user.getUsername(), e.getMessage());
+        }
+        double marginCap = resolveMarginCap(accountTotal);
+        double addedMargin = 0;
+
         List<String> opened = new ArrayList<>();
         // [v3.14 参数防呆] 记录本轮已告警过的非法参数策略，避免同一策略的多个候选重复刷日志
         Set<String> invalidParamStrategies = new HashSet<>();
@@ -1254,6 +1346,23 @@ public class TradeEngineService {
             if (avail < effOpenMargin) {
                 cand.put("unopen_reason", String.format("保证金不足(%.2f<%.2f)", avail, effOpenMargin));
                 continue;
+            }
+
+            // [v3.15 组合层敞口] 所有策略共用一份保证金预算：
+            // 已用(存量持仓) + 本轮已开 + 本笔 若超过「总资产 × 比例上限」则停止本轮开仓。
+            // 空仓时强制放行第一笔，避免账户较小时比例上限把开仓彻底卡死。
+            if (marginCap > 0) {
+                double committed = usedMargin + addedMargin;
+                boolean isFirstPosition = committed <= 1e-9;
+                if (!isFirstPosition && committed + effOpenMargin > marginCap) {
+                    cand.put("unopen_reason", String.format("组合敞口上限(已用%.2f+本轮%.2f+本笔%.2f>上限%.2f)",
+                            usedMargin, addedMargin, effOpenMargin, marginCap));
+                    log.info("[auto-trade:{}] 组合敞口已达上限: 已用 {}+本轮 {}+本笔 {} > 上限 {}"
+                                    + "（总资产 {} × {}），停止本轮后续开仓",
+                            user.getUsername(), fmt(usedMargin), fmt(addedMargin),
+                            fmt(effOpenMargin), fmt(marginCap), fmt(accountTotal), maxTotalMarginRatio);
+                    break;
+                }
             }
 
             // [v3.4 单笔风险上限] 本仓最大止损额 = effOpenMargin * |sl_ratio|% 
@@ -1326,6 +1435,7 @@ public class TradeEngineService {
                 opened.add(sym0);
                 avail -= effOpenMargin;
                 rt.availableMargin = BigDecimal.valueOf(avail);
+                addedMargin += effOpenMargin; // [v3.15] 同步累加本轮已占用，供后续候选做预算判断
 
                 // 记录持仓
                 String strategy = cand.get("strategy").toString();

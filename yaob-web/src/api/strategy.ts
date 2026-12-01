@@ -33,3 +33,11 @@ export function getParamSchema() {
 export function paramCheck() {
   return request.get('/param_check')
 }
+
+/**
+ * 保存前预演校验：只读不写库。
+ * 返回 { errors: 必须修正(阻断), warnings: 极端值(二次确认后可存) }
+ */
+export function validateStrategyParams(params: Record<string, any>) {
+  return request.post('/param_validate', { strategy_params: params })
+}

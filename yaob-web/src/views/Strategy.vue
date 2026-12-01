@@ -106,7 +106,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getStrategyParams, saveStrategyParams, toggleStrategy, addStrategy, deleteStrategy, paramCheck } from '@/api/strategy'
+import { getStrategyParams, saveStrategyParams, toggleStrategy, addStrategy, deleteStrategy, paramCheck, validateStrategyParams } from '@/api/strategy'
 import { getDashboard } from '@/api/dashboard'
 import { useAuthStore } from '@/stores/auth'
 
@@ -335,13 +335,52 @@ async function handleParamCheck() {
 }
 
 async function handleSave(key: string) {
+  // 1) 本地即时校验：不依赖网络，输错立刻能感知
   const errs = validateParams(key)
   if (errs.length) {
     ElMessage.error(errs.length === 1 ? errs[0] : `${errs[0]}（另有 ${errs.length - 1} 项问题）`)
     return
   }
+
   savingMap[key] = true
   try {
+    // 2) 后端预演校验：以 StrategyParamSchema 为准，拿到 errors / warnings
+    let warnings: string[] = []
+    try {
+      const res: any = await validateStrategyParams({ [key]: paramsData.value[key] })
+      const d = res?.data || res || {}
+      if (Array.isArray(d.errors) && d.errors.length) {
+        ElMessage.error(
+          d.errors.length === 1 ? d.errors[0] : `${d.errors[0]}（另有 ${d.errors.length - 1} 项问题）`,
+        )
+        return
+      }
+      warnings = Array.isArray(d.warnings) ? d.warnings : []
+    } catch {
+      // 预演失败不阻断保存——真正的强校验仍在写库前执行
+    }
+
+    // 3) 黄档：极端值二次确认。允许保存，但必须让用户看清它意味着什么
+    if (warnings.length) {
+      const html = warnings.map((w) => `• ${w}`).join('<br/>')
+      try {
+        await ElMessageBox.confirm(
+          `<div style="line-height:1.75">以下参数属于<b>极端值</b>，保存后策略行为会明显偏离常规：` +
+            `<div style="margin-top:10px;padding:8px 10px;background:#fdf6ec;border-left:3px solid #e6a23c;color:#8a6d3b;font-size:13px">${html}</div></div>`,
+          `策略 ${key.toUpperCase()} — 确认使用极端参数`,
+          {
+            dangerouslyUseHTMLString: true,
+            confirmButtonText: '我了解，仍要保存',
+            cancelButtonText: '返回修改',
+            type: 'warning',
+          },
+        )
+      } catch {
+        return // 用户选择返回修改
+      }
+    }
+
+    // 4) 提交（后端会再校验一次，双重保险）
     await saveStrategyParams({ [key]: paramsData.value[key] })
     ElMessage.success(`策略 ${key.toUpperCase()} 参数已保存`)
   } catch {
