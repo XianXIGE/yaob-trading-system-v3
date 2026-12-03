@@ -232,8 +232,61 @@ bash /opt/yaob-deploy/rollback.sh
 |---|---|---|
 | 2026-12-03 | v3.14.0 | 新增 Telegram 持仓快照跟单模块（解析/差异/闸口/执行/前端三页/13 接口）；`db-init/04_tg_follow.sql`；compose 增加 TG_* 与 ADMIN_PASSWORD；deploy.sh 校验扩到 13 表 + source 列 + 占位符检查；新增 `verify-tg.sh` |
 | 2026-12-03 | — | 门禁：后端 `mvn test` 84/84 全绿；前端 Vite build + `vue-tsc` 零错误；干净库迁移 13 表全通过 |
+| 2026-12-03 | — | **已上线生产**：代码推送 GitHub 并部署至 `150.158.91.2`，见第 10 节 |
 
-## 10. 已知限制
+---
+
+## 10. 本次上线实录（2026-12-03）
+
+### 10.1 结果
+
+| 项 | 结果 |
+|---|---|
+| 访问地址 | **https://jarvis-wx.cloud/yaob/**（HTTP 200，证书沿用 Let's Encrypt，2027-02-28 到期） |
+| 主机 | `150.158.91.2`（VM-0-16-ubuntu），部署目录 `/opt/yaob-trading-system-v3` |
+| 镜像 | backend `yaob-backend:3.14.0`、web `yaob-trading-system-v3-web:3.9.0` |
+| 数据库 | **13 张表**（含 4 张 `tg_*`）、`open_positions.source`、`idx_user_source_status`、`uk_source_message` 全部就位 |
+| 管理员 | `XJarvis` 登录 200；schema 占位符已被 03_admin.sql 替换 |
+| 接口 | `/api/dashboard` 200（扫描器在跑）、`/api/tg/health` 200 → `enabled=false, pollerRunning=false` |
+| 自检 | `verify-tg.sh` **通过 13 / 失败 0** |
+| 模块状态 | `TG_ENABLED=false`，等待第 3 节的人工 5 步 |
+
+### 10.2 代码提交（GitHub `XianXIGE/yaob-trading-system-v3` master）
+
+```
+8814e50 fix(tg): SnapshotParserService 补 @Service，修复轮询服务构造注入失败
+9706643 fix(tg): @MapperScan 补 com.yaob.telegram.mapper，修复 tg Mapper 未被扫描
+9808d22 fix(merge): BacktestRunner 保留 C5-2 止盈止损纯函数；TradeHistory 保留 ECharts 类型标注
+5f3d74f fix(merge): TradeEngineService/SimTradeService 三方合并，同时保留 v3.15 与 C5
+6676751 feat(tg): v3.14 Telegram 持仓快照跟单 + M0 前置安全加固
+57c4a97 (基线) 参数变更留痕 + 极端值二次确认 + 组合层敞口 + 凭据失败可见
+```
+
+**关键取舍**：本地评审目录的代码基线早于远端 master（远端多出 12-01 的「参数防呆 / 参数留痕 / 组合层敞口」5 个提交）。若直接推送会把这批改动回退成旧值（A 策略 tp 800→300、C 策略 drop 96→8、E 策略 -86→-20 等）。因此改为**以远端为基线、只叠加 Telegram 与 M0 改动**，重叠文件用三方合并保留双方逻辑。
+
+### 10.3 部署中暴露并修复的 3 个问题
+
+| # | 现象 | 根因 | 修复 |
+|---|---|---|---|
+| 1 | 镜像构建失败：`C5FundSafetyTest` 找不到 `isSingleRiskExceeded / calcMaxSingleRisk / MIN_RISK_FLOOR_USDT / SIGNAL_PRIORITY_DESC / shouldClosePosition` | C5 资金安全改造只在本地评审版，远端没有 | `git merge-file` 三方合并 `TradeEngineService`、`SimTradeService`、`BacktestRunner`，零冲突，双方逻辑共存 |
+| 2 | 启动失败：`No qualifying bean of type TgSignalSourceMapper` | `@MapperScan("com.yaob.mapper")` 不含 `com.yaob.telegram.mapper`；类上的 `@Mapper` 在存在 `@MapperScan` 时不会自动生效 | 改为 `@MapperScan({"com.yaob.mapper", "com.yaob.telegram.mapper"})` |
+| 3 | 启动失败：`No qualifying bean of type SnapshotParserService` | 该类是纯函数工具，未标 `@Service`，轮询层却按构造器注入 | 补 `@Service`，逻辑保持无状态，单测仍可 `new` |
+
+> **教训**：以上 2、3 都属于「单测全绿但 Spring 上下文起不来」的集成缺口。M1 的 84 个用例全部是 Mock 单测，没有一次真实启动。建议 P1 增加一个 `@SpringBootTest` 冒烟用例（H2 或 Testcontainers），否则每次发布仍要靠部署暴露这类问题。
+
+### 10.4 回滚点
+
+| 备份 | 路径 |
+|---|---|
+| 旧交付包 | `/opt/yaob-deploy.bak-20261203` |
+| 旧 `.env` | `/opt/env.bak-20261203` |
+| 代码回退 | `cd /opt/yaob-trading-system-v3 && git reset --hard 57c4a97` 后重建镜像 |
+
+数据库表结构不需要回退：`tg_*` 与 `source` 列对旧代码无副作用，且已有快照/审计数据价值。
+
+---
+
+## 11. 已知限制
 
 1. **解析是固定格式正则**，只认「当前全部持仓 / 持仓数量：N」的样本结构；对方改文案（换行、全角符号、加 emoji）会落到 `PARSE_INCOMPLETE` 并只留痕不执行，需更新正则或补样本。
 2. **快照语义**：系统按「全量持仓快照差异」推断开平仓，不解析自然语言指令；同一账号两次快照间隔过长（>300s）按 `STALE` 处理。
