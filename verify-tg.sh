@@ -24,7 +24,8 @@ q()  { docker exec yaob-mysql mysql --default-character-set=utf8mb4 -uroot -p"$R
 
 echo "======== 1. 容器状态 ========"
 for c in yaob-mysql yaob-redis yaob-backend yaob-web; do
-  st=$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null || echo missing)
+  st=$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null | head -1)
+  [ -z "$st" ] && st="missing"
   [ "$st" = "running" ] && ok "$c running" || bad "$c 状态=$st"
 done
 
@@ -102,7 +103,8 @@ case "$XCODE" in
 esac
 
 if [ "$MODE" = "mtproto" ]; then
-  TST=$(docker inspect --format '{{.State.Status}}' yaob-tg-ingest 2>/dev/null || echo missing)
+  TST=$(docker inspect --format '{{.State.Status}}' yaob-tg-ingest 2>/dev/null | head -1)
+  [ -z "$TST" ] && TST="missing"
   if [ "$TST" = "running" ]; then
     ok "tg-ingest 采集器运行中"
     HB=$(docker exec yaob-tg-ingest sh -c 'cat /data/heartbeat 2>/dev/null' || echo "")
