@@ -88,7 +88,9 @@ public class TelegramPollingService implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         if (!properties.isEnabled()) {
-            log.info("Telegram polling disabled by tg.enabled=false");
+            // 把模式一并打进日志：否则 tg.enabled=false 时看不出当前配的是 bot 还是 mtproto，
+            // 排查「为什么没收到消息」时容易误判。
+            log.info("Telegram source disabled by tg.enabled=false (mode={})", properties.getMode());
             return;
         }
         if (MODE_MTPROTO.equalsIgnoreCase(properties.getMode())) {
