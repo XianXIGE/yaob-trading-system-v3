@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -37,6 +38,15 @@ public class SimTradeService {
     private static final BigDecimal SIM_OPEN_MARGIN = new BigDecimal("5");
     /** 每轮最多并行持仓数 */
     private static final int SIM_MAX_POSITIONS = 10;
+
+    /** [C5-4] 候选信号按 priority 降序（涨幅/优先级最高者优先），供开仓与单测共用。 */
+    static final Comparator<Map<String, Object>> SIGNAL_PRIORITY_DESC = (a, b) ->
+            Double.compare(priorityOf(b), priorityOf(a));
+
+    private static double priorityOf(Map<String, Object> sig) {
+        Object v = sig == null ? null : sig.get("priority");
+        return v instanceof Number ? ((Number) v).doubleValue() : 0.0;
+    }
 
     @Autowired
     private StrategyDetectorService strategyDetector;
@@ -169,10 +179,8 @@ public class SimTradeService {
         if (signals.isEmpty()) return;
 
         // [C5-4修复] 按 priority 降序取前 N 个（择优取涨幅/优先级最高者）。
-        // 原比较器 Double.compare(a,b) 是升序，实际取到最弱信号；对调 a/b 参数改为降序。
-        signals.sort((a, b) -> Double.compare(
-                b.get("priority") instanceof Number ? ((Number) b.get("priority")).doubleValue() : 0,
-                a.get("priority") instanceof Number ? ((Number) a.get("priority")).doubleValue() : 0));
+        // 原比较器 Double.compare(a,b) 是升序，实际取到最弱信号；改用统一降序比较器。
+        signals.sort(SIGNAL_PRIORITY_DESC);
         for (Map<String, Object> sig : signals) {
             if (current >= SIM_MAX_POSITIONS) break;
             openPosition(simUserId, sig);

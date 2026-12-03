@@ -178,6 +178,11 @@ public class TradeEngineService {
     /** [v3.13.1 P0] G策略杠杆封顶: 价格口径止损(-5%~-15%)下 20x 会致价格仅跌~5%即爆仓, 封顶 5x 保证止损前有充足保证金缓冲。 */
     private static final int G_LEVERAGE_CAP = 5;
 
+    /** [C5-3] 单笔风险硬上限：账户总资产的 1%（用户风险档位上限，当前无独立配置字段）。 */
+    static final double USER_RISK_PCT_CAP = 0.01;
+    /** [C5-3] 正数下限(U)：避免极小账户上限为 0 时所有仓位都被拦截。 */
+    static final double MIN_RISK_FLOOR_USDT = 0.01;
+
     /** [v3.12] 二级熔断阈值: 周亏损比例(相对总资产), 触发后停开仓至下周一 */
     private static final double WEEKLY_LOSS_CIRCUIT_BREAKER_RATIO = 0.10; // 10%
     /** [v3.12] 三级熔断阈值: 账户历史最大回撤比例(相对峰值总资产), 触发后停开仓 */
@@ -1375,14 +1380,11 @@ public class TradeEngineService {
             if (riskP != null) riskSlRatio = getParamDouble(riskP, "sl_ratio");
             double thisRisk = effOpenMargin * Math.abs(riskSlRatio) / 100.0;
             // [C5-3修复] 原 minRiskFloor 与 thisRisk 表达式完全相同，导致 max(...) >= thisRisk 恒成立、判断永 false。
-            // 产品意图：以"默认 5U 保证金档位"对应的止损额作为保底风险，使小账户也能按默认档位正常开仓；
-            // 只有当用户自定义档位风险同时超过"总资产1%"和"默认档位风险"时才拦截(档位远超账户承受能力)。
-            double minRiskFloor = new BigDecimal("5.00")
-                    .multiply(BigDecimal.valueOf(Math.abs(riskSlRatio)))
-                    .divide(BigDecimal.valueOf(100))
-                    .doubleValue();
-            double maxSingleRisk = Math.max(totalAssetsNow * 0.01, minRiskFloor);
-            if (totalAssetsNow > 0 && thisRisk > maxSingleRisk) {
+            // 新口径：单笔风险上限 = min(账户总资产×1%, 用户风险档位×总资产)，并设正数下限 0.01U；
+            // 用户档位当前无独立配置字段，沿用产品既定 1%（USER_RISK_PCT_CAP），小账户按此硬上限保护。
+            double userRiskPctCap = USER_RISK_PCT_CAP;
+            double maxSingleRisk = calcMaxSingleRisk(totalAssetsNow, userRiskPctCap);
+            if (isSingleRiskExceeded(thisRisk, totalAssetsNow, userRiskPctCap)) {
                 cand.put("unopen_reason", String.format("单笔风险超限(%s>%s)", fmt(thisRisk), fmt(maxSingleRisk)));
                 log.warn("[auto-trade:{}] {} 单笔风险超限 止损额={} > 上限={}, 跳过", user.getUsername(), sym0, fmt(thisRisk), fmt(maxSingleRisk));
                 continue;
@@ -1571,6 +1573,23 @@ public class TradeEngineService {
     /** 保留两位小数的金额格式化 */
     private static String fmt(double v) {
         return String.format("%.2f", v);
+    }
+
+    /**
+     * [C5-3] 单笔风险上限（纯函数，供开仓风控与单测共用）：
+     * maxSingleRisk = min(总资产×1%, 用户风险档位×总资产)，并保留 0.01U 正数下限。
+     * 原实现用 max(总资产×1%, thisRisk)，因下限与本次风险完全相同导致判断恒 false。
+     */
+    static double calcMaxSingleRisk(double totalAssets, double userRiskPctCap) {
+        if (totalAssets <= 0) return MIN_RISK_FLOOR_USDT;
+        double effectivePct = Math.min(USER_RISK_PCT_CAP, Math.max(0.0, userRiskPctCap));
+        return Math.max(MIN_RISK_FLOOR_USDT,
+                Math.min(totalAssets * USER_RISK_PCT_CAP, totalAssets * effectivePct));
+    }
+
+    /** [C5-3] 本次止损额是否超过单笔风险上限；总资产无效时不拦截（由其他门槛兜底）。 */
+    static boolean isSingleRiskExceeded(double thisRisk, double totalAssets, double userRiskPctCap) {
+        return totalAssets > 0 && thisRisk > calcMaxSingleRisk(totalAssets, userRiskPctCap);
     }
 
     /**
