@@ -65,55 +65,117 @@ bash /opt/yaob-deploy/verify-tg.sh
 
 ---
 
-## 3. 启用跟单：5 步（唯一需要人工的部分）
+## 3. 启用跟单：先选一条取消息模式
 
-### 第 1 步：建 Bot（BotFather）
+### 3.0 判断依据：这个群是不是你自己的？
 
-1. Telegram 搜索 `@BotFather` → `/newbot` → 起名 → 拿到形如 `123456789:AAH...` 的 Token；
-2. **必须** `/setprivacy` → 选该 Bot → **Disable**。否则 Bot 在群里只能收到 `/命令`，收不到持仓快照正文；
-3. 把 Bot 拉进信号群，设为**管理员**（或至少允许读取消息）。
+| 你能做到 | 用哪种模式 | 取消息方式 |
+|---|---|---|
+| 能把 Bot 拉进群并设为管理员 | **bot** | 后端自己调 Bot API `getUpdates` 长轮询 |
+| 只是群成员，发不出消息 | **mtproto** | `tg-ingest` 用你的账号被动监听 |
 
-> Token 只在这一步出现一次。系统内提交后即以 AES-GCM 加密入库，页面回显永远是 `****`。
+> **当前部署按 mtproto 配置。** 目标群 `t.me/c/2568478710/926111` 是私有超级群/频道
+> （`/c/` 前缀专用于无公开用户名的私有 chat），chat_id = `-1002568478710`。
+> 群不归自己所有、拿不到管理员权限，Bot 加不进去，因此 Bot API 这条路走不通。
 
-### 第 2 步：取群 chat_id
+### 3.1 模式 B：MTProto 采集器（当前采用）
 
-Bot 进群后，在群里发一条任意消息，然后浏览器打开：
+**前提**：你的账号是该群成员，能正常收到新消息。不需要管理员权限，也不需要发消息权限。
 
+> **网络前提（本机已实测）**：这台服务器无法直连 Telegram 数据中心——`149.154.167.51`、
+> `149.154.175.50`、`149.154.167.91`、`91.108.56.130` 的 443 端口全部超时，
+> 且 `api.telegram.org` 的 DNS 被污染成 Facebook 的网段。
+> 因此采集器必须走宿主机代理，`.env` 里已设 `TG_PROXY=http://host.docker.internal:10809`，
+> 实测该代理对 Telegram DC 返回 `200 Connection established`（CONNECT 隧道可用）。
+
+**第 1 步：申请 api_id / api_hash**
+
+1. 浏览器打开 https://my.telegram.org ，用你的 Telegram 账号登录（验证码发到 Telegram App，不是短信）
+2. 点 **API development tools**
+3. App title 填 `yaob-reader`，Short name 填 `yaobreader`，URL 留空，Platform 选 **Other**
+4. 记下 `App api_id`（数字）和 `App api_hash`（32 位）
+
+**第 2 步：登录生成 session（只做一次，交互式）**
+
+```bash
+cd /opt/yaob-trading-system-v3
+docker build -t yaob-tg-ingest:1.0.0 tg-ingest
+docker run --rm -it \
+  --add-host=host.docker.internal:host-gateway \
+  -e TG_API_ID=你的api_id \
+  -e TG_API_HASH=你的api_hash \
+  -e TG_PROXY=http://host.docker.internal:10809 \
+  yaob-tg-ingest:1.0.0 python login.py
 ```
-https://api.telegram.org/bot<Token>/getUpdates
+
+按提示输入手机号（含国家码，如 `+8613800138000`）、Telegram 收到的 5 位验证码、
+两步验证密码（如果开启了）。最后会打印一整行 `TG_SESSION='1BVts...'`。
+
+> 这一步只能你本人完成。session 等同于账号登录凭证，写进 `.env` 后不要外传、不要进 git。
+
+**第 3 步：写入 `.env`**
+
+```bash
+cd /opt/yaob-trading-system-v3
+sed -i 's|^TG_API_ID=.*|TG_API_ID=你的api_id|' .env
+sed -i 's|^TG_API_HASH=.*|TG_API_HASH=你的api_hash|' .env
+python3 write_session.py
 ```
 
-在返回 JSON 里找 `result[].message.chat.id`，**群 ID 是负数**（如 `-1001234567890`）。
-若服务器不能直连 Telegram，用本机浏览器打开同一条链接即可。
+`write_session.py` 由部署包提供，运行后按提示粘贴 `login.py` 打印的 session 即可，
+它会用引号整体写入 `TG_SESSION`，避免 session 内的特殊字符被 shell 或 sed 破坏。
 
-### 第 3 步：后台提交信号源
+**第 4 步：启动采集器**
 
-登录 → 「Telegram 跟单 / 信号源配置」→ 填：
+```bash
+cd /opt/yaob-trading-system-v3
+docker compose -f docker-compose.prod.yml --profile mtproto up -d tg-ingest
+docker logs -f yaob-tg-ingest
+```
+
+日志出现 `logged in: id=... username=...` 与 `watching chat -100...` 即正常；
+`docker ps` 里状态应为 `healthy`（心跳文件 3 分钟内更新）。
+
+**第 5 步：后台配信号源**
+
+「Telegram 跟单 / 信号源配置」：
 
 | 字段 | 填什么 | 注意 |
 |---|---|---|
-| Bot Token | 第 1 步的 Token | 保存后只显示 `****`；再次编辑时保留 `****` 表示沿用原值 |
-| 群 chat_id | 第 2 步的负数 ID | 填错会导致 `getUpdates` 收到别的群消息 |
-| 群名称 | 任意，便于识别 | 仅展示用 |
-| 发送者白名单 | 允许触发跟单的 username 或用户 ID | **空名单会拒绝所有消息**，必须填 |
-| 账号名 | 默认 `熬鹰` | 多主账号分流键，须与消息头账号名一致 |
+| Bot Token | **留空** | mtproto 模式不用 Bot |
+| 群 chat_id | `-1002568478710` | 必须与 `.env` 的 `TG_CHAT_ID` 一致，否则投递被拒 |
+| 群名称 | 任意，便于识别 | 仅展示 |
+| 发送者白名单 | 允许触发的 username 或用户 ID | **空名单会拒绝所有消息** |
+| 账号名 | 默认 `熬鹰` | 须与消息头账号名一致 |
 
-点「测试连接」，状态变 `CONNECTED` 即通。
-
-### 第 4 步：打开总开关
+**第 6 步：先 DRY，再开总开关**
 
 ```bash
 sed -i 's/^TG_ENABLED=.*/TG_ENABLED=true/' /opt/yaob-trading-system-v3/.env
 cd /opt/yaob-trading-system-v3 && docker compose -f docker-compose.prod.yml up -d backend
 ```
 
-> 服务器不能直连 `api.telegram.org` 时，同时设置
-> `TG_PROXY=http://host.docker.internal:10809`（走宿主机代理）后再重启。
+跟随用户先选 `DRY`，等群里来一条快照，核对「跟单日志」里的币对、方向、数量与原文一致，再切 `LIVE`。
 
-### 第 5 步：跟随用户订阅
+### 3.2 模式 A：Bot API（群是你自己的）
 
-用户侧（需 VIP）→「我的跟单」→ 选择信号源 + 账号名 → 设跟随比例（默认 5%，上限 20%）、杠杆、最大持仓数、`DRY/LIVE`。
-**首轮必须用 `DRY` 跑通一到两条快照**，核对 `tg_sync_task` 里算出的开平仓方向和数量，再切 `LIVE`（需二次确认）。
+1. `@BotFather` → `/newbot` 拿 Token → `/setprivacy` **Disable** → 拉进群并设为管理员
+2. 浏览器开 `https://api.telegram.org/bot<Token>/getUpdates`，取 `message.chat.id`（负数）
+3. `.env` 改 `TG_MODE=bot`，重启 backend
+4. 后台信号源填 Token + chat_id + 白名单，点「测试连接」，状态变 `CONNECTED`
+5. `.env` 开 `TG_ENABLED=true`，重启 backend
+
+### 3.3 两种模式对照
+
+| | bot | mtproto |
+|---|---|---|
+| 前提 | 群管理权限，能把 Bot 拉进群 | 只是群成员 |
+| 谁在取消息 | 后端自己长轮询 | `tg-ingest` 容器 |
+| 需要什么凭据 | Bot Token | api_id + api_hash + session |
+| 消息延迟 | 长轮询 1–3 秒 | 推送，通常 <1 秒 |
+| 账号风险 | 无 | 有（只读、低频可控，但不为零） |
+| 下游处理 | 解析 / 白名单 / 幂等 / 差异 / 闸口 / 执行 | 完全相同 |
+
 
 ---
 
@@ -233,6 +295,7 @@ bash /opt/yaob-deploy/rollback.sh
 | 2026-12-03 | v3.14.0 | 新增 Telegram 持仓快照跟单模块（解析/差异/闸口/执行/前端三页/13 接口）；`db-init/04_tg_follow.sql`；compose 增加 TG_* 与 ADMIN_PASSWORD；deploy.sh 校验扩到 13 表 + source 列 + 占位符检查；新增 `verify-tg.sh` |
 | 2026-12-03 | — | 门禁：后端 `mvn test` 84/84 全绿；前端 Vite build + `vue-tsc` 零错误；干净库迁移 13 表全通过 |
 | 2026-12-03 | — | **已上线生产**：代码推送 GitHub 并部署至 `150.158.91.2`，见第 10 节 |
+| 2026-12-03 | v3.15.0 | 新增 **MTProto 采集模式**：`tg-ingest` 容器（Telethon 只读）、`/api/internal/tg/ingest` 接收接口、`TG_MODE=bot / mtproto` 开关、`TG_INGEST_TOKEN`、`write_session.py`；nginx 屏蔽 `/api/internal/`；`verify-tg.sh` 增加第 7 节 |
 
 ---
 
@@ -283,6 +346,53 @@ bash /opt/yaob-deploy/rollback.sh
 | 代码回退 | `cd /opt/yaob-trading-system-v3 && git reset --hard 57c4a97` 后重建镜像 |
 
 数据库表结构不需要回退：`tg_*` 与 `source` 列对旧代码无副作用，且已有快照/审计数据价值。
+
+---
+
+### 10.5 v3.15 MTProto 改造实录（2026-12-03 下午）
+
+**起因**：信号群 `t.me/c/2568478710/926111` 是私有超级群/频道，群不归用户所有，拿不到管理员权限，
+Bot 无法被拉进群，Bot API 方案不可用。改用用户账号以普通成员身份被动读取。
+
+**已完成**
+
+| 项 | 内容 |
+|---|---|
+| 新增容器 | `yaob-tg-ingest:1.0.0`（226MB，Python 3.11 + Telethon 1.46，非 root，只读监听） |
+| 新增接口 | `POST /api/internal/tg/ingest`，令牌常量时间校验，`tg.enabled=false` 时 503 |
+| 模式开关 | `TG_MODE=mtproto`，后端不再发起 `getUpdates` 长轮询 |
+| 下游复用 | 解析 / 白名单 / 幂等落库 / 差异 / R1–R11 闸口 / 执行，未改一行 |
+| 安全 | nginx 对外 404 屏蔽 `/yaob/api/internal/`；采集器在容器网络内直连 `backend:8100` |
+| 镜像版本 | backend 升至 `3.15.0` |
+| 自检 | `verify-tg.sh` 16 通过 / 0 失败 |
+
+**实测发现的两个环境硬约束**
+
+1. **Telegram 直连不通**：`149.154.167.51`、`149.154.175.50`、`149.154.167.91`、`91.108.56.130`
+   的 443 端口全部超时，`api.telegram.org` 的 DNS 被污染成 Facebook 网段。
+   → 采集器必须经宿主机代理 `10809`（sing-box，监听 `0.0.0.0`，CONNECT 实测返回 `200`）。
+2. **Maven 直连 Central 挂起**：`docker compose build` 卡 30 分钟无进展，构建容器 `.m2` 停在 137M。
+   → 后端 `Dockerfile` 增加 `MAVEN_PROXY_HOST` / `MAVEN_PROXY_PORT` 构建参数，
+   compose `build.args` 从 `.env` 取值；补齐依赖后整体构建 18 分钟完成。
+
+**另外发现但本次未改的存量问题**
+
+`.env` 里 `ADMIN_PASSWORD_HASH=$2b$10$...` 会被 compose 当作变量插值（每次 compose 命令都告警
+`The "dD4OT" variable is not set`）。当前不影响运行——管理员口令在首次部署时已写入数据库，
+`AdminBootstrap` 只在哈希仍是占位符时才注入。但**将来若需重新注入会失败**。
+修法是把 `.env` 中的 `$` 写成 `$$`，并在 `deploy.sh` 写 SQL 时还原。属独立修复项，本次未动。
+
+**提交链**
+
+| 提交 | 内容 |
+|---|---|
+| `4a9533b` | MTProto 采集器 + 内部接收接口 + 模式开关 + nginx 屏蔽 |
+| `5faadbf` | Dockerfile 支持构建期 Maven 代理 |
+| `ec3e0f9` | 固定 telethon/aiohttp 版本，pip 默认清华源 |
+| `002fcaa` | COPY 目标改 `./`，兼容经典 builder |
+
+**当前状态**：`TG_ENABLED=false`，采集器未启动（缺 `TG_API_ID` / `TG_API_HASH` / `TG_SESSION`）。
+后端 `TG_MODE=mtproto` 已生效，但不接收任何消息，也不会产生交易动作。
 
 ---
 
