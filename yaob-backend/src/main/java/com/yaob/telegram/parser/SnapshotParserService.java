@@ -11,15 +11,21 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.springframework.stereotype.Service;
+
 /**
  * 持仓快照纯函数解析器。
  *
- * <p>输入 Telegram 消息原文，输出 {@link ParsedSnapshot}。无 IO、无 Spring 依赖、
- * 无外部服务调用，可直接单测。解析失败一律返回非 PARSED 状态，绝不抛异常到调用链，
+ * <p>输入 Telegram 消息原文，输出 {@link ParsedSnapshot}。无 IO、无外部服务调用，
+ * 可直接单测。解析失败一律返回非 PARSED 状态，绝不抛异常到调用链，
  * 由调用方按状态决定是否丢弃。
  *
  * <p>格式基准：需求文档第 7 章真实样本（熬鹰 ANTUSDT 做空快照）。
+ *
+ * <p>标注 {@code @Service} 仅为让轮询层通过构造器注入；逻辑本身保持无状态、无 Spring 依赖，
+ * 单测仍可直接 {@code new SnapshotParserService()}。
  */
+@Service
 public class SnapshotParserService {
 
     /** 默认快照最大时效（秒），与 tg.max-age-sec 一致 */
