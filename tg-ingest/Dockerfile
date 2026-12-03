@@ -11,10 +11,10 @@ WORKDIR /app
 # 国内拉 PyPI 很慢，默认走清华镜像；境外机器可 --build-arg 覆盖为官方源
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 
-COPY requirements.txt .
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" -r requirements.txt
 
-COPY ingest.py login.py .
+COPY ingest.py login.py ./
 
 RUN useradd -r -u 10001 -g root tgingest \
     && mkdir -p /data \
