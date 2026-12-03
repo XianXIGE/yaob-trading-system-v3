@@ -1,0 +1,15 @@
+# Telegram 持仓快照跟单模块配置（M1 独占，零冲突）
+# 由 application.yml 的 spring.config.import: optional:classpath:application-tg.yml 加载（M0/A5）
+# Bot Token 不在此处配置：由管理员通过 /api/tg/source 提交，CryptoUtil AES-GCM 加密入库
+tg:
+  enabled: ${TG_ENABLED:false}
+  api-base: ${TG_API_BASE:https://api.telegram.org}
+  proxy: ${TG_PROXY:}
+  poll-timeout-sec: ${TG_POLL_TIMEOUT_SEC:10}
+  poll-idle-ms: ${TG_POLL_IDLE_MS:500}
+  max-age-sec: ${TG_SNAPSHOT_MAX_AGE_SEC:300}
+  cooldown-sec: ${TG_SYNC_COOLDOWN_SEC:60}
+  follow-pct-default: ${TG_FOLLOW_PCT_DEFAULT:5}
+  follow-pct-max: ${TG_FOLLOW_PCT_MAX:20}
+  max-positions: ${TG_MAX_POSITIONS:3}
+  scan-keyword: ${TG_SCAN_KEYWORD:当前全部持仓}

@@ -41,6 +41,8 @@ public class OpenPosition {
     private BigDecimal pnl;
     @TableField("pnl_ratio")
     private BigDecimal pnlRatio;
+    @TableField("source")
+    private String source;
 
     // [v3.6] G策略参考位（动态计算，替代固定百分比止盈止损）
     @TableField("defense_price")

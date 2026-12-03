@@ -90,6 +90,24 @@ DEFAULT_CRYPTO = [
 ADMIN_USER = os.getenv("ADMIN_USER", "XJarvis")
 
 
+def get_admin_password() -> str:
+    """管理员初始口令必须由环境变量 ADMIN_PASSWORD 注入。
+
+    不提供默认值：硬编码默认口令（如 admin123）等同把管理员账号公开在仓库里，
+    任何能读到脚本的人都能登录后台。缺失时拒绝创建管理员，由运维显式指定。
+    """
+    pwd = os.getenv("ADMIN_PASSWORD")
+    if not pwd:
+        print("❌ 缺少环境变量 ADMIN_PASSWORD：拒绝以默认口令创建管理员账号。")
+        print("   请设置后重试：export ADMIN_PASSWORD='<strong-password>'")
+        sys.exit(1)
+    if len(pwd) < 12:
+        print("❌ ADMIN_PASSWORD 长度不足 12 位，弱口令可能被暴力破解，请更换。")
+        sys.exit(1)
+    return pwd
+
+
+
 def load_json(path: Path, default=None):
     if path.exists():
         try:
@@ -301,7 +319,8 @@ def migrate(v2_dir: Path, mysql_config: dict, encryption_key: bytes):
     if not users_data:
         print("\n  ⚠️ 无用户数据，创建默认管理员账号...")
         import bcrypt
-        default_hash = bcrypt.hashpw(b"admin123", bcrypt.gensalt()).decode()
+        admin_password = get_admin_password()
+        default_hash = bcrypt.hashpw(admin_password.encode("utf-8"), bcrypt.gensalt()).decode()
         cursor.execute("""
             INSERT INTO users (username, password_hash, is_vip, is_admin, auto_trade_enabled)
             VALUES (%s, %s, 1, 1, 0)
@@ -322,7 +341,8 @@ def migrate(v2_dir: Path, mysql_config: dict, encryption_key: bytes):
                 INSERT IGNORE INTO excluded_symbols (user_id, symbol, category)
                 VALUES (%s, %s, 'large_cap')
             """, (admin_id, sym))
-        print(f"  ✅ 管理员 {ADMIN_USER} 已创建 (密码: admin123)")
+        print(f"  ✅ 管理员 {ADMIN_USER} 已创建/口令已由 ADMIN_PASSWORD 注入（口令不回显）")
+        print("  ⚠️ 请首次登录后立即修改管理员口令")
         print(f"  ✅ 策略配置 + 黑名单已初始化")
 
     # =====================================================

@@ -42,17 +42,89 @@ public class PositionService {
         return openPositionMapper.findOpenByUserId(userId);
     }
 
+    /** 逐腿平仓单元：positionSide 仅用于下单，平仓方向由该腿净持仓符号决定。 */
+    record CloseLeg(String positionSide, String side, double qty) {}
+
+    /**
+     * 从币安 account.positions 按 positionSide 聚合待平数量（H8）。
+     * Hedge 返回 LONG/SHORT 两腿（固定顺序，便于日志/单测稳定）；Oneway 返回 BOTH 净额。
+     * 包可见 static，便于单测直接覆盖选择逻辑。
+     */
+    static List<CloseLeg> buildCloseLegs(JsonNode positionsNode, String sym, boolean hedge) {
+        Map<String, Double> amtBySide = new LinkedHashMap<>();
+        if (hedge) {
+            amtBySide.put("LONG", 0.0);
+            amtBySide.put("SHORT", 0.0);
+        } else {
+            amtBySide.put("BOTH", 0.0);
+        }
+        if (positionsNode != null && positionsNode.isArray()) {
+            for (JsonNode p : positionsNode) {
+                if (p == null || !p.isObject()) continue;
+                JsonNode symbolNode = p.get("symbol");
+                if (symbolNode == null || !sym.equals(symbolNode.asText())) continue;
+                JsonNode amtNode = p.get("positionAmt");
+                if (amtNode == null || amtNode.isNull()) continue;
+                double a;
+                try {
+                    a = Double.parseDouble(amtNode.asText());
+                } catch (NumberFormatException ex) {
+                    continue;
+                }
+                if (a == 0) continue;
+                String ps;
+                if (hedge) {
+                    JsonNode sideNode = p.get("positionSide");
+                    ps = sideNode == null || sideNode.isNull() || sideNode.asText().isBlank()
+                            ? (a > 0 ? "LONG" : "SHORT")
+                            : sideNode.asText().trim().toUpperCase();
+                    // 异常/缺失 positionSide 时按持仓正负推断，避免把腿归错
+                    if (!"LONG".equals(ps) && !"SHORT".equals(ps)) ps = a > 0 ? "LONG" : "SHORT";
+                } else {
+                    ps = "BOTH";
+                }
+                amtBySide.merge(ps, a, Double::sum);
+            }
+        }
+        List<CloseLeg> legs = new ArrayList<>();
+        for (Map.Entry<String, Double> e : amtBySide.entrySet()) {
+            double net = e.getValue();
+            if (Math.abs(net) < 1e-12) continue;
+            legs.add(new CloseLeg(e.getKey(), net > 0 ? "SELL" : "BUY", Math.abs(net)));
+        }
+        return legs;
+    }
+
+    /** 从下单响应提取真实成交均价，解析失败按 0 处理（走行情兜底）。 */
+    private static double extractFillPrice(JsonNode orderResult) {
+        if (orderResult == null) return 0;
+        try {
+            if (orderResult.has("avgPrice") && !orderResult.get("avgPrice").isNull()) {
+                String s = orderResult.get("avgPrice").asText();
+                return s.isBlank() ? 0 : Double.parseDouble(s);
+            }
+            if (orderResult.has("price") && !orderResult.get("price").isNull()) {
+                String s = orderResult.get("price").asText();
+                return s.isBlank() ? 0 : Double.parseDouble(s);
+            }
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+        return 0;
+    }
+
     /**
      * 按 symbol 平仓：优先从币安实时账户读取真实持仓直接下平仓单，
      * 不再依赖数据库 open_positions 记录（实盘可能有手动/其他来源的仓库中查不到）。
      * symbol 可能是 "ONG/USDT"(前端normSymbol)或 "ONGUSDT"，统一去掉斜杠对齐币安格式。
      *
+     * <p>H8：Hedge 双向持仓按 positionSide=LONG/SHORT 逐腿聚合、逐腿下单，
+     * 不再用净额把多空两腿抵消成一笔；Oneway 模式按 BOTH 净额平仓。
+     *
      * <p>事务说明：本方法内 open_positions / trade_history / strategy_stat 的多次写入
      * 由 {@code @Transactional(rollbackFor = Exception.class)} 包裹，任一本地写入失败整体回滚。
-     * 已知限制一：币安实际下单是事务边界外的远程调用，远程已成交但本地写库失败时无法自动回滚
-     * 链上成交，需依赖对账/补偿任务处理（不在本次范围）。
-     * 已知限制二：Hedge 双向持仓按净额(amt 累加)平仓，仅下一个平仓单，同一 symbol 的多空双腿
-     * 不会被逐腿独立平掉；完整逐腿平仓改造较大，作为后续项，此处不引入未经验证的复杂改动。
+     * 已知限制：币安实际下单是事务边界外的远程调用，远程已成交但本地写库失败时无法自动回滚
+     * 链上成交；多腿场景下后一腿下单失败时前一腿成交同样需依赖对账/补偿任务处理。
      */
     @Transactional(rollbackFor = Exception.class)
     public void closePositionBySymbol(Long userId, String symbol) {
@@ -79,44 +151,25 @@ public class PositionService {
         }
 
         boolean hedge = "hedge".equalsIgnoreCase(user.getPositionMode());
-        double realClosePrice = 0;
+        // 每条腿有自己的真实成交价；按 positionSide 存档，供对应方向的本地记录使用
+        Map<String, Double> closePriceBySide = new HashMap<>();
+        int legCount = 0;
 
         try {
             // 从币安实时账户读取真实持仓
             JsonNode acct = fapi.account(apiKey, apiSecret);
             JsonNode positionsNode = acct != null ? acct.get("positions") : null;
-            double amt = 0;
-            if (positionsNode != null && positionsNode.isArray()) {
-                for (JsonNode p : positionsNode) {
-                    String psym = p.get("symbol").asText();
-                    if (!sym.equals(psym)) continue;
-                    double a = p.get("positionAmt").asDouble();
-                    if (a == 0) continue;
-                    // 按净额累加；Hedge 双向持仓此处只取净额（见方法头注释的已知限制二）
-                    amt += a;
-                }
-            }
-            if (amt == 0) {
+            List<CloseLeg> legs = buildCloseLegs(positionsNode, sym, hedge);
+            if (legs.isEmpty()) {
                 throw new RuntimeException("币安账户中无 " + sym + " 持仓");
             }
-
-            // 方向：amt>0 做多(平仓SELL)，amt<0 做空(平仓BUY)
-            String side = amt > 0 ? "SELL" : "BUY";
-            double qty = Math.abs(amt);
-            String ps = hedge
-                    ? (amt > 0 ? "LONG" : "SHORT")
-                    : "BOTH";
-
-            log.info("[close_position] userId={} symbol={} 真实持仓 qty={} side={} positionSide={}",
-                    userId, sym, qty, side, ps);
-            JsonNode orderResult = fapi.closePosition(sym, qty, side, ps, apiKey, apiSecret);
-            // 优先用下单返回的真实成交均价 avgPrice 作为平仓价
-            if (orderResult != null) {
-                if (orderResult.has("avgPrice") && !orderResult.get("avgPrice").isNull()) {
-                    realClosePrice = Double.parseDouble(orderResult.get("avgPrice").asText());
-                } else if (orderResult.has("price") && !orderResult.get("price").isNull()) {
-                    realClosePrice = Double.parseDouble(orderResult.get("price").asText());
-                }
+            for (CloseLeg leg : legs) {
+                log.info("[close_position] userId={} symbol={} 逐腿平仓 side={} qty={} positionSide={}",
+                        userId, sym, leg.side(), leg.qty(), leg.positionSide());
+                JsonNode orderResult = fapi.closePosition(sym, leg.qty(), leg.side(), leg.positionSide(), apiKey, apiSecret);
+                double fillPrice = extractFillPrice(orderResult);
+                if (fillPrice > 0) closePriceBySide.put(leg.positionSide(), fillPrice);
+                legCount++;
             }
         } catch (RuntimeException e) {
             throw e;
@@ -124,15 +177,15 @@ public class PositionService {
             throw new RuntimeException("平仓失败: " + e.getMessage());
         }
 
-        // 平仓价：优先用下单真实成交价，兜底用实时行情 lastPrice
-        double closePrice = realClosePrice;
-        if (closePrice <= 0) {
+        // 行情兜底价：仅当某腿没有真实成交价时才获取
+        double lastPrice = 0;
+        if (closePriceBySide.size() < legCount) {
             try {
                 for (Map<String, Object> t : fapi.allTickers()) {
                     Object tsym = t.get("symbol");
                     if (tsym != null && sym.equals(tsym.toString())) {
                         Object lp = t.get("lastPrice");
-                        if (lp != null) closePrice = Double.parseDouble(lp.toString());
+                        if (lp != null) lastPrice = Double.parseDouble(lp.toString());
                         break;
                     }
                 }
@@ -148,6 +201,10 @@ public class PositionService {
                 double entry = pos.getEntryPrice() != null ? pos.getEntryPrice().doubleValue() : 0;
                 String dir = pos.getDirection();
                 double qtyD = pos.getQty() != null ? pos.getQty().doubleValue() : 0;
+                // 按腿取真实成交价：Hedge 多/空腿分开，Oneway 统一用 BOTH 净额腿
+                String legKey = hedge ? ("SHORT".equalsIgnoreCase(dir) ? "SHORT" : "LONG") : "BOTH";
+                Double legPrice = closePriceBySide.get(legKey);
+                double closePrice = (legPrice != null && legPrice > 0) ? legPrice : lastPrice;
                 // 盈亏: SHORT(做空)平仓为买入, 跌了赚(entry-close); LONG(做多)涨了赚(close-entry)
                 double pnl = (closePrice > 0 && entry > 0)
                         ? ("SHORT".equalsIgnoreCase(dir)

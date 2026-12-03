@@ -41,6 +41,18 @@
             <el-icon><Warning /></el-icon>
             <span>黑名单</span>
           </el-menu-item>
+          <el-menu-item index="/signal-follow">
+            <el-icon><Connection /></el-icon>
+            <span>信号跟单</span>
+          </el-menu-item>
+          <el-menu-item index="/signal-follow/logs">
+            <el-icon><Tickets /></el-icon>
+            <span>跟单日志</span>
+          </el-menu-item>
+          <el-menu-item v-if="auth.isAdmin" index="/signal-follow/source">
+            <el-icon><Tools /></el-icon>
+            <span>信号源配置</span>
+          </el-menu-item>
           <el-menu-item v-if="auth.isAdmin" index="/admin">
             <el-icon><UserFilled /></el-icon>
             <span>管理后台</span>
@@ -66,6 +78,18 @@
           <el-menu-item index="/blacklist">
             <el-icon><Warning /></el-icon>
             <span>黑名单</span>
+          </el-menu-item>
+          <el-menu-item index="/signal-follow">
+            <el-icon><Connection /></el-icon>
+            <span>信号跟单</span>
+          </el-menu-item>
+          <el-menu-item index="/signal-follow/logs">
+            <el-icon><Tickets /></el-icon>
+            <span>跟单日志</span>
+          </el-menu-item>
+          <el-menu-item v-if="auth.isAdmin" index="/signal-follow/source">
+            <el-icon><Tools /></el-icon>
+            <span>信号源配置</span>
           </el-menu-item>
           <el-menu-item v-if="auth.isAdmin" index="/admin">
             <el-icon><UserFilled /></el-icon>

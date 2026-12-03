@@ -12,6 +12,9 @@ server:
         timeout: 30m
 
 spring:
+  # Telegram 跟单模块配置单独放 application-tg.yml；optional 保证文件缺失时仍可启动
+  config:
+    import: optional:classpath:application-tg.yml
   datasource:
     url: jdbc:mysql://localhost:3307/yaob_v3?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
     username: yaob

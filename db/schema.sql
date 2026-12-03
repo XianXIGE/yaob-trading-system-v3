@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS `strategy_stats` (
 INSERT INTO `users`
   (`username`, `password_hash`, `is_vip`, `is_admin`, `binance_api_key`, `binance_api_secret`, `auto_trade_enabled`)
 VALUES
-  ('XJarvis', '$2a$10$JbKD/z7GMPguEuKx8GsNROKyg5OdQ8NN.oMzlB6osvTT/oLNkmR6y', 1, 1, '', '', 0)
+  ('XJarvis', '__SET_BY_ADMIN_PASSWORD_ENV__', 1, 1, '', '', 0)
 ON DUPLICATE KEY UPDATE `is_vip` = VALUES(`is_vip`);
 
 -- -------------------------------------------------------

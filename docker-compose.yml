@@ -75,6 +75,9 @@ services:
       SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
       FAPI_PROXY: http://host.docker.internal:10809
       ADMIN_USER: ${ADMIN_USER}
+      # 管理员初始口令：仅用于首次启动替换 schema.sql 中的占位哈希（AdminBootstrap），
+      # 已设置过口令后重启不会覆盖。缺失时管理员无法登录，需手动设置。
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       YAOB_ENCRYPTION_KEY: ${YAOB_ENCRYPTION_KEY}
       COINGECKO_PROXY: http://host.docker.internal:10809
     ports:

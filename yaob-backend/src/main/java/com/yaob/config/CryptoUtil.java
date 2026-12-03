@@ -1,5 +1,6 @@
 package com.yaob.config;
 
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -15,6 +16,7 @@ import java.util.Base64;
  * AES-GCM 加密工具，用于加密敏感数据（如币安 API Key/Secret）
  * 密钥从配置文件 yaob.encryption.key 读取，环境变量 YAOB_ENCRYPTION_KEY 可覆盖
  */
+@Slf4j
 @Component
 public class CryptoUtil {
 
@@ -73,8 +75,10 @@ public class CryptoUtil {
         if (ciphertext == null || ciphertext.isEmpty()) {
             return ciphertext;
         }
-        // 兼容旧数据：不是加密格式（没有冒号）——这种情况可能是未加密的明文，直接返回
-        if (!ciphertext.contains(":")) {
+        // 兼容旧数据：不是加密格式（没有冒号）——这种情况可能是未加密的明文，直接返回。
+        // 安全要求：必须显式告警并要求批量迁移，禁止以静默方式继续使用明文密钥。
+        if (isPlaintext(ciphertext)) {
+            log.warn("检测到明文密钥（兼容分支）：历史 API Key/Secret 尚未加密，必须立即批量迁移为 AES-GCM 格式；本次按明文返回，日志不记录明文值。");
             return ciphertext;
         }
         try {
@@ -100,5 +104,13 @@ public class CryptoUtil {
     public boolean isEncrypted(String value) {
         if (value == null || value.isEmpty()) return false;
         return value.contains(":") && value.split(":", 2).length == 2;
+    }
+
+    /**
+     * 判断是否为未加密的历史明文值：非空且不含 AES-GCM 的 "iv:ciphertext" 冒号分隔符。
+     * 供迁移脚本与启动检查批量定位需要加密的历史明文记录；任何调用方都不得打印明文值。
+     */
+    public boolean isPlaintext(String value) {
+        return value != null && !value.isEmpty() && !value.contains(":");
     }
 }

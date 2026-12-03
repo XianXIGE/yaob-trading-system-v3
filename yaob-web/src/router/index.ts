@@ -13,6 +13,15 @@ const routes: RouteRecordRaw[] = [
       { path: 'strategy', name: 'Strategy', component: () => import('@/views/Strategy.vue') },
       { path: 'history', name: 'TradeHistory', component: () => import('@/views/TradeHistory.vue') },
       { path: 'blacklist', name: 'Blacklist', component: () => import('@/views/Blacklist.vue') },
+      // ===== Telegram 信号跟单（M1）=====
+      { path: 'signal-follow', name: 'MyFollow', component: () => import('@/views/MyFollow.vue') },
+      { path: 'signal-follow/logs', name: 'TgFollowLogs', component: () => import('@/views/TgFollowLogs.vue') },
+      {
+        path: 'signal-follow/source',
+        name: 'SignalSourceConfig',
+        component: () => import('@/views/SignalSourceConfig.vue'),
+        meta: { requiresAdmin: true },
+      },
       {
         path: 'admin',
         name: 'Admin',
