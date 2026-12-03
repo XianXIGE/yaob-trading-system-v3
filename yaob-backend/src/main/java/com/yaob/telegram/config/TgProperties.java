@@ -54,4 +54,25 @@ public class TgProperties {
     private int maxPositions = 3;
 
     private String scanKeyword = "当前全部持仓";
+
+    /**
+     * 取消息模式：
+     * <ul>
+     *   <li>{@code bot}——后端自己用 Bot API 长轮询（需要把 Bot 拉进群，要求群管理权限）</li>
+     *   <li>{@code mtproto}——由外部 tg-ingest 采集器（Telethon 用户账号）投递，
+     *       后端只暴露内部接收接口，不再发起 Bot API 请求</li>
+     * </ul>
+     *
+     * <p>两种模式共用解析、白名单、幂等落库、差异引擎、R1–R11 闸口与执行层，
+     * 差异只在「消息从哪来」这一层。</p>
+     */
+    private String mode = "bot";
+
+    /**
+     * MTProto 采集器投递消息用的内部令牌，通过 {@code X-Ingest-Token} 头校验。
+     *
+     * <p>为空时内部 ingest 接口一律拒绝（安全默认：宁可拒收，也不留无鉴权入口）。
+     * 该接口同时受 nginx 侧屏蔽与容器网络隔离保护，不对外暴露。</p>
+     */
+    private String ingestToken = "";
 }

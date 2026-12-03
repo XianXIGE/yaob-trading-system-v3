@@ -47,6 +47,7 @@ public class TelegramPollingService implements ApplicationRunner {
     private static final Logger log = LoggerFactory.getLogger(TelegramPollingService.class);
     private static final String STATUS_CONNECTED = "CONNECTED";
     private static final String STATUS_ERROR = "ERROR";
+    private static final String MODE_MTPROTO = "mtproto";
     private static final long BASE_RETRY_MS = 1000L;
     private static final long MAX_RETRY_MS = 30000L;
 
@@ -90,6 +91,11 @@ public class TelegramPollingService implements ApplicationRunner {
             log.info("Telegram polling disabled by tg.enabled=false");
             return;
         }
+        if (MODE_MTPROTO.equalsIgnoreCase(properties.getMode())) {
+            log.info("Telegram source mode=mtproto: Bot API polling skipped; "
+                    + "messages are pushed by tg-ingest via /api/internal/tg/ingest");
+            return;
+        }
         if (!started.compareAndSet(false, true)) {
             return;
         }
@@ -101,6 +107,24 @@ public class TelegramPollingService implements ApplicationRunner {
         });
         executor.execute(this::pollLoop);
         log.info("Telegram polling started");
+    }
+
+    /**
+     * MTProto 采集器投递入口。
+     *
+     * <p>与 Bot 轮询共用同一套处理逻辑（关键词、白名单、解析、幂等落库、闸口、执行），
+     * 区别只在于没有 getUpdates 游标：重复投递由 {@code tg_snapshot} 的
+     * {@code uk_source_message(source_id, message_id)} 唯一键 + INSERT IGNORE 兜底，
+     * 因此断线重连、采集器重试都不会重复下单。
+     *
+     * @param update 已归一成 Bot API 结构的更新（update_id 取 message_id）
+     * @param source 命中的信号源配置
+     */
+    public void ingestExternal(TgUpdate update, TgSignalSource source) {
+        if (update == null || source == null) {
+            return;
+        }
+        processMessage(update, source);
     }
 
     @PreDestroy
@@ -189,16 +213,25 @@ public class TelegramPollingService implements ApplicationRunner {
     }
 
     private void processUpdate(TgUpdate update, TgSignalSource source, TgPollingCursor cursor) {
+        processMessage(update, source);
+        cursor.advance(update.getUpdateId());
+    }
+
+    /**
+     * 单条消息的核心处理链：文本校验 → 关键词 → 白名单 → 解析 → 幂等落库 → 执行。
+     *
+     * <p>不含游标推进，供 Bot 轮询与 MTProto 投递两条入口共用。
+     * 日志只输出 sourceId、消息 id 与固定异常类名，绝不输出消息原文与 Token。
+     */
+    private void processMessage(TgUpdate update, TgSignalSource source) {
         TgUpdate.TgMessage message = update.getMessage();
         if (message == null || !update.hasText()) {
-            cursor.advance(update.getUpdateId());
             return;
         }
 
         String text = message.getText();
         String keyword = properties.getScanKeyword();
         if (keyword == null || keyword.trim().isEmpty() || !text.contains(keyword)) {
-            cursor.advance(update.getUpdateId());
             return;
         }
 
@@ -209,7 +242,6 @@ public class TelegramPollingService implements ApplicationRunner {
         }
         Collection<String> whitelist = parseWhitelist(source.getId(), source.getSenderWhitelist());
         if (!TgWhitelist.isAllowed(sender, senderId, whitelist)) {
-            cursor.advance(update.getUpdateId());
             return;
         }
 
@@ -226,7 +258,6 @@ public class TelegramPollingService implements ApplicationRunner {
                 handler.handle(parsed, source, snapshotId);
             }
         }
-        cursor.advance(update.getUpdateId());
     }
 
     private ParsedSnapshot parseSnapshot(String text) {

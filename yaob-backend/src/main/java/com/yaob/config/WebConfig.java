@@ -48,16 +48,19 @@ public class WebConfig implements WebMvcConfigurer {
                 .addPathPatterns("/api/login", "/api/register");
 
         // CSRF 防护（除登录/注册外的所有写请求）
+        // /api/internal/** 放行：这是容器内采集器（tg-ingest）调用的机器接口，没有浏览器会话，
+        // 无法携带 CSRF token；其鉴权由 X-Ingest-Token 承担，且 nginx 已拒绝外部访问该前缀。
         registry.addInterceptor(new CsrfInterceptor())
                 .addPathPatterns("/api/**")
-                .excludePathPatterns("/api/login", "/api/register");
+                .excludePathPatterns("/api/login", "/api/register", "/api/internal/**");
 
         // 认证拦截器
         registry.addInterceptor(new AuthInterceptor())
                 .addPathPatterns("/api/**")
                 .excludePathPatterns(
                         "/api/login",
-                        "/api/register"
+                        "/api/register",
+                        "/api/internal/**"
                 );
     }
 
