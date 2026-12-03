@@ -89,6 +89,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
+import type { EChartsOption } from 'echarts'
 import { getTradeHistory, getTradeProfitStats } from '@/api/position'
 import { getStrategyStats } from '@/api/strategy'
 import ProfitChart from '@/components/ProfitChart.vue'
@@ -104,7 +105,7 @@ const filter = reactive({
   dateRange: null as [string, string] | null,
 })
 
-const dailyChartOption = computed(() => {
+const dailyChartOption = computed<EChartsOption>(() => {
   const daily = profitData.value?.daily || []
   return {
     tooltip: { trigger: 'axis' },
@@ -130,7 +131,7 @@ const dailyChartOption = computed(() => {
   }
 })
 
-const symbolChartOption = computed(() => {
+const symbolChartOption = computed<EChartsOption>(() => {
   const bySymbol = (profitData.value?.by_symbol || []).slice(0, 15)
   return {
     tooltip: { trigger: 'axis' },
@@ -156,7 +157,7 @@ const symbolChartOption = computed(() => {
   }
 })
 
-const strategyChartOption = computed(() => {
+const strategyChartOption = computed<EChartsOption>(() => {
   const ss = strategyStats.value
   return {
     tooltip: { trigger: 'item' },

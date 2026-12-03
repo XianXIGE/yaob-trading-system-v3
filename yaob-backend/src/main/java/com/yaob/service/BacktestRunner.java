@@ -152,10 +152,7 @@ public class BacktestRunner {
                     double last = bar.getClose().doubleValue();
                     double pnlRatio = dir.equals("LONG")
                             ? pct(last, openPosPrice) : pct(openPosPrice, last);
-                    boolean close = false;
-                    String reason = null;
-                    if (slMult < 0 && pnlRatio <= slMult) { close = true; reason = "sl"; }
-                    else if (tpMult > 0 && pnlRatio >= tpMult) { close = true; reason = "tp"; }
+                    boolean close = shouldClosePosition(pnlRatio, tpMult, slMult);
                     if (close) {
                         double pnl = BT_MARGIN * pnlRatio / 100.0 - BT_MARGIN * slippagePct / 100.0;
                         equity += pnl;
@@ -228,6 +225,17 @@ public class BacktestRunner {
             backtestResultMapper.updateById(r);
             return r;
         }
+    }
+
+    /**
+     * [C5-2] 止盈止损判定（纯函数，供回测与单测共用）。
+     * 口径统一：pnlRatio 来自 TradeMath.pct() 为百分数（涨10%返回10）；
+     * tpRatio / slRatio 来自策略参数亦为百分数（如 800 / -20），三者直接比较，
+     * 不得再对阈值做 /100 或 ×100 换算，否则涨 8% 即触发 tp=800 的止盈。
+     */
+    static boolean shouldClosePosition(double pnlRatio, double tpRatio, double slRatio) {
+        if (slRatio < 0 && pnlRatio <= slRatio) return true;
+        return tpRatio > 0 && pnlRatio >= tpRatio;
     }
 
     // ==================== 回测历史K线注入（消除未来函数）====================
