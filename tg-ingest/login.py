@@ -13,14 +13,32 @@ Telegram 发来的 5 位验证码，以及两步验证密码（如果开了）�
 """
 import os
 import sys
+from urllib.parse import urlparse
 
 from telethon.sessions import StringSession
 from telethon.sync import TelegramClient
 
 
+def build_proxy(raw):
+    """登录同样要连 Telegram DC，国内机房必须走代理。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlparse(raw)
+    if not parsed.hostname:
+        return None
+    ptype = "socks5" if (parsed.scheme or "").lower().startswith("socks5") else "http"
+    return (ptype, parsed.hostname, parsed.port or (1080 if ptype == "socks5" else 8080))
+
+
 def main():
     api_id = int(os.environ.get("TG_API_ID") or input("api_id: ").strip())
     api_hash = (os.environ.get("TG_API_HASH") or input("api_hash: ").strip()).strip()
+    proxy = build_proxy(os.environ.get("TG_PROXY"))
+    if proxy:
+        print("using proxy %s:%s" % (proxy[1], proxy[2]))
 
     with TelegramClient(
         StringSession(),
@@ -29,6 +47,7 @@ def main():
         device_model="yaob-reader",
         system_version="Linux",
         app_version="1.0.0",
+        proxy=proxy,
     ) as client:
         me = client.get_me()
         print()

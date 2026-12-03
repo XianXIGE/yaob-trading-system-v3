@@ -25,6 +25,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import aiohttp
 from telethon import TelegramClient, events
@@ -73,6 +74,32 @@ def load_config():
     ).strip()
     CFG.ingest_token = required_env("TG_INGEST_TOKEN")
     CFG.timeout = float(os.environ.get("TG_INGEST_TIMEOUT", "10"))
+    CFG.proxy = build_proxy(os.environ.get("TG_PROXY", ""))
+
+
+def build_proxy(raw):
+    """把 http://host:port 解析成 Telethon 需要的 (type, host, port)。
+
+    Telethon 连的是 Telegram DC 的 IP:443，不是 api.telegram.org，所以走的是
+    HTTP CONNECT 隧道（python-socks 提供），而不是普通 HTTP 代理请求。
+    sing-box / Clash 这类混合端口都支持 CONNECT 到任意端口，实测可用。
+
+    返回 None 表示直连。国内机房通常直连不通（DC 的 443 被封），必须配代理。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlparse(raw)
+    if not parsed.hostname:
+        log.warning("TG_PROXY format invalid, falling back to direct connection")
+        return None
+    scheme = (parsed.scheme or "http").lower()
+    ptype = "socks5" if scheme.startswith("socks5") else "http"
+    port = parsed.port or (1080 if ptype == "socks5" else 8080)
+    log.info("using %s proxy %s:%s", ptype, parsed.hostname, port)
+    return (ptype, parsed.hostname, port)
 
 
 def to_peer(chat_id):
@@ -210,6 +237,7 @@ async def main():
         device_model="yaob-reader",
         system_version="Linux",
         app_version="1.0.0",
+        proxy=CFG.proxy,
     )
     await client.connect()
     if not await client.is_user_authorized():

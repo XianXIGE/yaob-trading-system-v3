@@ -1,2 +1,4 @@
-telethon>=1.34,<2
-aiohttp>=3.9,<4
+# 固定版本，避免 pip 回溯到要求 multidict<7 的旧 aiohttp
+# （aiohttp 3.9/3.10 与 telethon 1.46 的 multidict 要求冲突，实测 ResolutionImpossible）
+telethon==1.46.0
+aiohttp==3.14.5
